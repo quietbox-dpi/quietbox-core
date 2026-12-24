@@ -1,13 +1,13 @@
-//! Packet-level desync. Feed it outgoing TCP packets; it says whether to let each one through and
+//! Packet-level desync. Feed it outgoing TCP and UDP packets; it says whether to let each one through and
 //! which packets to inject. It does no I/O.
 //!
 //! A strategy is turned into a list of `Step`s (what to send, at which stream offset, real or
 //! fake), and a single emitter builds the packets.
 use crate::{
     config::Profile,
-    packet::{self, Segment, TcpPacket},
+    packet::{self, Segment, TcpPacket, UdpPacket},
     proto::{self, L7, Marker, Pos},
-    strategy::{IpIdMode, Kind, PacketStrategy, Split},
+    strategy::{IpIdMode, Kind, PacketStrategy, Split, UdpMode},
     tls_mod::{self, FakeTls},
 };
 use std::{collections::HashMap, net::IpAddr, ops::Range, time::{Duration, Instant}};
@@ -71,7 +71,10 @@ impl Engine {
     }
 
     pub fn process(&mut self, raw: &[u8], now: Instant, out: &mut Vec<OutPacket>) -> Verdict {
-        let Some(p) = TcpPacket::parse(raw) else { return Verdict::Pass };
+        let Some(p) = TcpPacket::parse(raw) else {
+            let handled = UdpPacket::parse(raw).is_some_and(|p| self.desync_udp(&p, out).is_some());
+            return if handled { Verdict::Drop } else { Verdict::Pass };
+        };
         if self.purged.is_none_or(|t| now - t > FLOW_IDLE) {
             self.flows.retain(|_, f| now - f.seen < FLOW_IDLE);
             self.purged = Some(now);
@@ -115,6 +118,60 @@ impl Engine {
             }
         }
         if self.wants(data, l7) && self.desync(&p, data, 0, l7, &mut None, out) { Verdict::Drop } else { Verdict::Pass }
+    }
+
+    /// `None` leaves the packet alone, otherwise `out` contains its replacement.
+    ///
+    /// Of the fooling options only `badsum` exists for UDP. As in zapret, a fake without it or a TTL
+    /// reaches the server: harmless for QUIC, which drops invalid packets, but other protocols may not.
+    fn desync_udp(&self, p: &UdpPacket, out: &mut Vec<OutPacket>) -> Option<()> {
+        let (s, payload) = (&self.strategy, p.payload());
+        // shortcut: the SNI is encrypted and not read, so as in zapret without a hostname a domain
+        // list matches nothing; decrypt the Initial once such profiles need UDP
+        if payload.is_empty() || !self.profile.domains.is_empty() {
+            return None;
+        }
+        let quic = proto::is_quic_initial(payload);
+        if !(quic || proto::is_known_udp(payload) || s.any_protocol) {
+            return None;
+        }
+        let tamper = s.udp == Some(UdpMode::Tamper) && proto::is_dht(payload);
+        if !(s.fake || tamper || s.udp == Some(UdpMode::IpFrag)) {
+            return None;
+        }
+
+        let base = first_id(p.ip_id());
+        let mut packets = Vec::new();
+        if s.fake {
+            // zapret's defaults: a short header packet for QUIC, zeros for the rest
+            let mut fake = vec![0; if quic { 620 } else { 64 }];
+            fake[0] = if quic { 0x40 } else { 0 };
+            let fake = p.build(s.ttl.unwrap_or(p.ttl()), self.ip_id(base, 0), s.fooling.badsum, &fake)?;
+            packets.resize(s.repeats, fake);
+        }
+        // a new first key, "00" with the value "x", keeps the message valid but hides the "d1:" start
+        let tampered = tamper.then(|| [b"d2:001:x", &payload[1..]].concat());
+        let id = self.ip_id(base, s.fake as u16);
+        // rebuilt even if unchanged: checksum offloading may have left the original's unfinished
+        let real = p.build(p.ttl(), id, false, tampered.as_deref().unwrap_or(payload))?;
+        if s.udp == Some(UdpMode::IpFrag) {
+            // like zapret, fall back to the end of the UDP header if the packet is too short
+            let pos = if s.udp_frag_pos < 8 + payload.len() { s.udp_frag_pos } else { 8 };
+            // the fragments are matched by id, so it cannot be 0
+            packets.extend(packet::fragment(&real, pos, first_id(id))?);
+        } else {
+            packets.push(real);
+        }
+        out.extend(packets.into_iter().map(|data| OutPacket { data, fallback: None }));
+        Some(())
+    }
+
+    fn ip_id(&self, base: u16, slot: u16) -> u16 {
+        match self.strategy.ip_id {
+            IpIdMode::Zero => 0,
+            IpIdMode::Rnd => fastrand::u16(1..),
+            _ => nonzero_add(base, slot),
+        }
     }
 
     fn wants(&self, request: &[u8], l7: L7) -> bool {
@@ -274,10 +331,7 @@ impl Engine {
 
     fn emit(&self, p: &TcpPacket, steps: Vec<Step>, next_id: &mut Option<u16>, out: &mut Vec<OutPacket>) -> bool {
         let s = &self.strategy;
-        let base = next_id.unwrap_or(match p.ip_id() {
-            0 => fastrand::u16(1..),
-            id => id,
-        });
+        let base = next_id.unwrap_or_else(|| first_id(p.ip_id()));
         // Without fakes ids follow stream order even when sent reversed, as if reordered in transit.
         let by_part = s.ip_id == IpIdMode::SeqGroup || !steps.iter().any(|s| s.fake);
         let mut used = 0;
@@ -285,11 +339,7 @@ impl Engine {
         for (i, step) in steps.iter().enumerate() {
             let slot = if by_part { step.part } else { i as u16 };
             used = used.max(slot + 1);
-            let ip_id = match s.ip_id {
-                IpIdMode::Zero => 0,
-                IpIdMode::Rnd => fastrand::u16(1..),
-                _ => nonzero_add(base, slot),
-            };
+            let ip_id = self.ip_id(base, slot);
             let build = |skip: usize| {
                 p.build(&Segment {
                     seq: p.seq().wrapping_add(step.at as u32).wrapping_sub((step.overlap - skip) as u32),
@@ -310,6 +360,10 @@ impl Engine {
     }
 }
 
+fn first_id(id: u16) -> u16 {
+    if id == 0 { fastrand::u16(1..) } else { id }
+}
+
 fn nonzero_add(id: u16, n: u16) -> u16 {
     match id.wrapping_add(n) {
         0 => 1,
@@ -320,7 +374,7 @@ fn nonzero_add(id: u16, n: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{packet::{checksums_ok, tests::sample}, tls_mod::sample_hello};
+    use crate::{packet::{checksums_ok, tests::{sample, sample_udp}}, proto::tests::sample_quic, tls_mod::sample_hello};
 
     const SEQ: u32 = u32::MAX - 100; // sequence numbers wrap inside the request
 
@@ -469,6 +523,71 @@ mod tests {
         let req = sample_hello("example.com", 1500);
         let out = run(&mut e, &req, 1400, false);
         assert_eq!((out.len(), server_view(&out, req.len())), (2, req.clone()));
+    }
+
+    /// The replacement for a UDP packet, empty if it was passed.
+    fn run_udp(s: &str, v6: bool, data: &[u8]) -> Vec<Vec<u8>> {
+        let mut e = Engine::new(Profile { name: String::new(), strategy: s.parse().unwrap(), domains: vec![] }).unwrap();
+        let mut out = vec![];
+        let verdict = e.process(&sample_udp(v6, data), Instant::now(), &mut out);
+        assert_eq!(verdict == Verdict::Drop, !out.is_empty());
+        out.into_iter().map(|o| o.data).collect()
+    }
+
+    #[test]
+    fn udp_fake() {
+        let quic = sample_quic(1);
+        for v6 in [false, true] {
+            let out = run_udp("--dpi-desync=fake,multisplit --dpi-desync-ttl=3 --dpi-desync-repeats=2", v6, &quic);
+            assert!(out.len() == 3 && out[0] == out[1] && out.iter().all(|p| checksums_ok(p)));
+            let (fake, real) = (UdpPacket::parse(&out[0]).unwrap(), UdpPacket::parse(&out[2]).unwrap());
+            assert_eq!((fake.ttl(), fake.payload().len(), fake.payload()[0]), (3, 620, 0x40));
+            assert_eq!((real.ttl(), real.payload()), (64, &quic[..]));
+            if !v6 {
+                assert_eq!((fake.ip_id(), real.ip_id()), (0x1234, 0x1235));
+            }
+            let out = run_udp("--dpi-desync=fake --dpi-desync-fooling=badsum", v6, &quic);
+            assert_eq!(out.iter().map(|p| checksums_ok(p)).collect::<Vec<_>>(), [false, true]);
+        }
+        let any = "--dpi-desync=fake --dpi-desync-ttl=3 --dpi-desync-any-protocol";
+        assert_eq!(UdpPacket::parse(&run_udp(any, false, b"game")[0]).unwrap().payload(), [0; 64]);
+    }
+
+    #[test]
+    fn udp_fragments() {
+        let quic = sample_quic(1);
+        for (v6, header) in [(false, 20), (true, 48)] {
+            for (pos, first) in [(8, 8), (24, 24), (4096, 8)] {
+                let out = run_udp(&format!("--dpi-desync=fake,ipfrag2 --dpi-desync-ttl=3 --ip-id=zero --dpi-desync-ipfrag-pos-udp={pos}"), v6, &quic);
+                assert_eq!((out.len(), out[1].len()), (3, header + first));
+                assert_eq!([&out[1][header..], &out[2][header..]].concat(), sample_udp(v6, &quic)[if v6 { 40 } else { 20 }..]);
+                assert!(v6 || (out[1][4..6] == out[2][4..6] && out[1][4..6] != [0, 0]));
+            }
+        }
+    }
+
+    #[test]
+    fn udp_tamper() {
+        let out = run_udp("--dpi-desync=tamper", false, b"d1:ad2:id4:abcde");
+        assert!(out.len() == 1 && checksums_ok(&out[0]));
+        assert_eq!(UdpPacket::parse(&out[0]).unwrap().payload(), b"d2:001:x1:ad2:id4:abcde");
+    }
+
+    #[test]
+    fn leaves_other_udp_alone() {
+        let quic = sample_quic(1);
+        let fake = "--dpi-desync=fake,ipfrag2 --dpi-desync-ttl=3";
+        assert!(run_udp(fake, false, b"unknown").is_empty());
+        assert!(run_udp(&format!("{fake} --dpi-desync-any-protocol"), false, b"").is_empty());
+        assert!(run_udp("--dpi-desync=tamper", false, &quic).is_empty());
+        assert!(run_udp("--dpi-desync=multisplit", false, &quic).is_empty());
+        // the host is unknown, so a profile with domains does not apply
+        let mut out = vec![];
+        assert_eq!(engine(fake).process(&sample_udp(false, &quic), Instant::now(), &mut out), Verdict::Pass);
+        assert!(out.is_empty());
+        // and UDP modes do nothing to TCP
+        let req = sample_hello("discord.com", 0);
+        assert!(run(&mut engine("--dpi-desync=ipfrag2"), &req, 1400, false)[0].data == sample(false, SEQ, &req));
     }
 
     #[test]

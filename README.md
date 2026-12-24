@@ -4,8 +4,8 @@ The engine behind quietbox, a tool for getting past DPI-based site blocking. A
 Rust workspace of three library crates, with no UI and nothing
 platform-specific.
 
-- `core-engine`: builds the split, fake and otherwise altered packets that
-  confuse DPI boxes. Option names follow [zapret](https://github.com/bol-van/zapret);
+- `core-engine`: builds the split, fake and otherwise altered TCP and UDP (QUIC)
+  packets that confuse DPI boxes. Option names follow [zapret](https://github.com/bol-van/zapret);
   the implementation is our own. Also has a proxy mode that works on streams
   instead of packets.
 - `dns-resolver`: DNS over HTTPS, TLS and plain UDP/TCP, a local stub, and a

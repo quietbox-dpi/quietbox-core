@@ -28,6 +28,16 @@ pub enum Split {
     HostFake,
 }
 
+/// What happens to the real UDP packet. Unlike zapret this can be combined with a `Split`, which
+/// only concerns TCP, because one strategy serves both protocols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpMode {
+    /// `ipfrag2`
+    IpFrag,
+    /// `tamper`, only changes DHT messages
+    Tamper,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IpIdMode {
     Seq,
@@ -41,6 +51,11 @@ pub enum IpIdMode {
 pub struct PacketStrategy {
     pub fake: bool,
     pub split: Option<Split>,
+    pub udp: Option<UdpMode>,
+    /// `ipfrag2`: offset in the IP payload, a multiple of 8
+    pub udp_frag_pos: usize,
+    /// also act on UDP protocols that are not recognized
+    pub any_protocol: bool,
     pub cuts: Vec<Pos>,
     pub overlap: Option<Pos>,
     pub overlap_pattern: Vec<u8>,
@@ -133,6 +148,9 @@ fn parse_packet(args: &[(&str, &str)]) -> Result<PacketStrategy, String> {
     let mut s = PacketStrategy {
         fake: false,
         split: None,
+        udp: None,
+        udp_frag_pos: 8, // right behind the UDP header
+        any_protocol: false,
         cuts: vec![],
         overlap: None,
         overlap_pattern: vec![0],
@@ -152,8 +170,15 @@ fn parse_packet(args: &[(&str, &str)]) -> Result<PacketStrategy, String> {
             "--dpi-desync" => {
                 for mode in v.split(',') {
                     let split = match mode {
-                        "fake" if !s.fake && s.split.is_none() => {
+                        "fake" if !s.fake && s.split.is_none() && s.udp.is_none() => {
                             s.fake = true;
+                            continue;
+                        }
+                        "ipfrag2" | "tamper" => {
+                            let udp = if mode == "tamper" { UdpMode::Tamper } else { UdpMode::IpFrag };
+                            if s.udp.replace(udp).is_some() {
+                                return Err("only one split mode is allowed".into());
+                            }
                             continue;
                         }
                         "multisplit" => Split::Multi,
@@ -166,6 +191,19 @@ fn parse_packet(args: &[(&str, &str)]) -> Result<PacketStrategy, String> {
                     if s.split.replace(split).is_some() {
                         return Err("only one split mode is allowed".into());
                     }
+                }
+            }
+            "--dpi-desync-ipfrag-pos-udp" => {
+                s.udp_frag_pos = number(k, v)?;
+                if s.udp_frag_pos == 0 || s.udp_frag_pos % 8 != 0 {
+                    return Err(format!("{k}: invalid '{v}'"));
+                }
+            }
+            "--dpi-desync-any-protocol" => {
+                s.any_protocol = match v {
+                    "" | "1" => true,
+                    "0" => false,
+                    _ => return Err(format!("{k}: invalid '{v}'")),
                 }
             }
             "--dpi-desync-split-pos" => s.cuts = cuts(v)?,
@@ -221,7 +259,7 @@ fn parse_packet(args: &[(&str, &str)]) -> Result<PacketStrategy, String> {
     }
     let sends_fakes = s.fake || matches!(s.split, Some(Split::Faked | Split::FakedDisorder | Split::HostFake));
     let f = &s.fooling;
-    if !s.fake && s.split.is_none() {
+    if !s.fake && s.split.is_none() && s.udp.is_none() {
         return Err("--dpi-desync is missing".into());
     }
     // a fake the server accepts corrupts the connection
@@ -258,6 +296,20 @@ mod tests {
     }
 
     #[test]
+    fn udp_options() {
+        let parse = |t: &str| {
+            let Kind::Packet(p) = t.parse::<Strategy>().unwrap().kind else { panic!() };
+            (p.fake, p.split, p.udp, p.udp_frag_pos, p.any_protocol)
+        };
+        assert_eq!(parse("--dpi-desync=ipfrag2"), (false, None, Some(UdpMode::IpFrag), 8, false));
+        assert_eq!(
+            parse("--dpi-desync=fake,multisplit,ipfrag2 --dpi-desync-ttl=3 --dpi-desync-ipfrag-pos-udp=24 --dpi-desync-any-protocol"),
+            (true, Some(Split::Multi), Some(UdpMode::IpFrag), 24, true)
+        );
+        assert_eq!(parse("--dpi-desync=tamper --dpi-desync-any-protocol=0"), (false, None, Some(UdpMode::Tamper), 8, false));
+    }
+
+    #[test]
     fn rejects() {
         for t in [
             "",
@@ -269,6 +321,11 @@ mod tests {
             "--dpi-desync=multisplit --split-pos=2",
             "--dpi-desync=multisplit --dpi-desync-split-seqovl-pattern=0xzz",
             "--dpi-desync=fakedsplit --dpi-desync-ttl=3 --dpi-desync-fakedsplit-mod=altorder=4",
+            "--dpi-desync=ipfrag2,tamper",
+            "--dpi-desync=ipfrag2,fake --dpi-desync-ttl=3",
+            "--dpi-desync=ipfrag2 --dpi-desync-ipfrag-pos-udp=12",
+            "--dpi-desync=ipfrag2 --dpi-desync-ipfrag-pos-udp=0",
+            "--dpi-desync=ipfrag2 --dpi-desync-any-protocol=x",
         ] {
             assert!(t.parse::<Strategy>().is_err(), "{t}");
         }
