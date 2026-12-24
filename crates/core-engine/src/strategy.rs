@@ -195,7 +195,7 @@ fn parse_packet(args: &[(&str, &str)]) -> Result<PacketStrategy, String> {
             }
             "--dpi-desync-ipfrag-pos-udp" => {
                 s.udp_frag_pos = number(k, v)?;
-                if s.udp_frag_pos == 0 || s.udp_frag_pos % 8 != 0 {
+                if s.udp_frag_pos == 0 || !s.udp_frag_pos.is_multiple_of(8) {
                     return Err(format!("{k}: invalid '{v}'"));
                 }
             }

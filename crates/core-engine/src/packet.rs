@@ -295,7 +295,7 @@ impl<'a> UdpPacket<'a> {
 pub(crate) fn fragment(p: &[u8], pos: usize, id: u16) -> Option<[Vec<u8>; 2]> {
     let v6 = p[0] >> 4 == 6;
     let (header, body) = p.split_at(if v6 { 40 } else { 20 });
-    if pos == 0 || pos % 8 != 0 || pos >= body.len() {
+    if pos == 0 || !pos.is_multiple_of(8) || pos >= body.len() {
         return None;
     }
     let id32 = fastrand::u32(1..); // IPv6 has its own, wider id
