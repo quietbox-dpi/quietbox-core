@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      # one failing check must not hide the others
+      - run: cargo clippy --all-targets -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo test
+        if: ${{ !cancelled() }}
