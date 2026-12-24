@@ -1,10 +1,9 @@
 //! Local SOCKS5/HTTP proxy that desyncs the first client message of every connection.
 //! Needs no privileges.
-use crate::{config::Profile, proto, strategy::Kind, stream};
-use socket2::SockRef;
+use crate::{config::Profile, proto, stream};
 use std::{future::Future, io, net::{IpAddr, SocketAddr}, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, Interest},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
     task::JoinSet,
     time::timeout,
@@ -72,7 +71,7 @@ async fn handle(mut client: TcpStream, profile: &Profile, resolve: &Resolve) -> 
     let (mut rr, mut rw) = remote.into_split();
     let up = async {
         let data = first_message(&mut cr, early).await?;
-        send_first(rw.as_ref(), data, profile).await?;
+        stream::send_first(rw.as_ref(), data, profile).await?;
         tokio::io::copy(&mut cr, &mut rw).await?;
         rw.shutdown().await
     };
@@ -199,63 +198,6 @@ async fn first_message(c: &mut OwnedReadHalf, mut buf: Vec<u8>) -> io::Result<Ve
         }
     }
     Ok(buf)
-}
-
-async fn send_first(remote: &TcpStream, data: Vec<u8>, profile: &Profile) -> io::Result<()> {
-    let wanted = proto::hostname(&data, proto::detect(&data)).is_some_and(|h| profile.matches(&h));
-    let Kind::Stream(s) = &profile.strategy.kind else { return write_all(remote, &data).await };
-    if !wanted {
-        return write_all(remote, &data).await;
-    }
-    let plan = stream::plan(s, data);
-    let mut from = 0;
-    for (i, &to) in plan.cuts.iter().chain([&plan.data.len()]).enumerate() {
-        let part = &plan.data[from..to];
-        let last = to == plan.data.len();
-        // Every other part expires at the first router. The kernel resends it with the normal TTL,
-        // so the network sees it after its successor.
-        let low_ttl = s.disorder && !last && i % 2 == 0;
-        let sent = send_part(remote, part, low_ttl, s.oob && !last && i == 0).await?;
-        write_all(remote, &part[sent..]).await?;
-        from = to;
-    }
-    Ok(())
-}
-
-async fn write_all(s: &TcpStream, mut data: &[u8]) -> io::Result<()> {
-    while !data.is_empty() {
-        s.writable().await?;
-        match s.try_write(data) {
-            Ok(n) => data = &data[n..],
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-/// One send call, so one TCP segment. Returns how much of `data` was sent.
-async fn send_part(s: &TcpStream, data: &[u8], low_ttl: bool, oob: bool) -> io::Result<usize> {
-    let sock = SockRef::from(s);
-    let v6 = s.peer_addr()?.is_ipv6();
-    let set_ttl = |ttl| if v6 { sock.set_unicast_hops_v6(ttl) } else { s.set_ttl(ttl) };
-    let normal = if v6 { sock.unicast_hops_v6()? } else { s.ttl()? };
-    s.async_io(Interest::WRITABLE, || {
-        if low_ttl {
-            set_ttl(1)?;
-        }
-        let sent = if oob {
-            // the receiver drops the urgent byte, a DPI may keep it in the stream
-            sock.send_out_of_band(&[data, &[0]].concat()).map(|n| n.min(data.len()))
-        } else {
-            s.try_write(data)
-        };
-        if low_ttl {
-            set_ttl(normal)?;
-        }
-        sent
-    })
-    .await
 }
 
 #[cfg(test)]

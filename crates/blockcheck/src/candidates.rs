@@ -9,8 +9,8 @@ fn parse(list: Vec<String>) -> Vec<Strategy> {
 
 /// For the local proxy.
 pub fn stream_candidates() -> Vec<Strategy> {
-    // Only Linux resends an urgent byte correctly after the first copy expired.
-    let modes: &[&str] = if cfg!(target_os = "linux") { &["", " --disorder", " --oob", " --oob --disorder"] } else { &["", " --disorder", " --oob"] };
+    // Only Linux kernels resend an urgent byte correctly after the first copy expired.
+    let modes: &[&str] = if cfg!(any(target_os = "linux", target_os = "android")) { &["", " --disorder", " --oob", " --oob --disorder"] } else { &["", " --disorder", " --oob"] };
     let mut v = vec![];
     for mode in modes {
         v.extend(CUTS.iter().map(|c| format!("--split-pos={c}{mode}")));

@@ -1,8 +1,12 @@
-//! Desync for ordinary sockets: how to cut the first message of a connection.
+//! Desync for ordinary sockets: how to cut and send the first message of a connection.
 use crate::{
+    config::Profile,
     proto::{self, L7},
-    strategy::StreamStrategy,
+    strategy::{Kind, StreamStrategy},
 };
+use socket2::SockRef;
+use std::io;
+use tokio::{io::Interest, net::TcpStream};
 
 pub struct Plan {
     pub data: Vec<u8>,
@@ -25,6 +29,64 @@ pub fn plan(s: &StreamStrategy, mut data: Vec<u8>) -> Plan {
         }
     }
     Plan { data, cuts }
+}
+
+/// Sends the first client message on `remote`, applying `profile`'s stream desync if it matches.
+pub async fn send_first(remote: &TcpStream, data: Vec<u8>, profile: &Profile) -> io::Result<()> {
+    let wanted = proto::hostname(&data, proto::detect(&data)).is_some_and(|h| profile.matches(&h));
+    let Kind::Stream(s) = &profile.strategy.kind else { return write_all(remote, &data).await };
+    if !wanted {
+        return write_all(remote, &data).await;
+    }
+    let plan = plan(s, data);
+    let mut from = 0;
+    for (i, &to) in plan.cuts.iter().chain([&plan.data.len()]).enumerate() {
+        let part = &plan.data[from..to];
+        let last = to == plan.data.len();
+        // Every other part expires at the first router. The kernel resends it with the normal TTL,
+        // so the network sees it after its successor.
+        let low_ttl = s.disorder && !last && i % 2 == 0;
+        let sent = send_part(remote, part, low_ttl, s.oob && !last && i == 0).await?;
+        write_all(remote, &part[sent..]).await?;
+        from = to;
+    }
+    Ok(())
+}
+
+async fn write_all(s: &TcpStream, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        s.writable().await?;
+        match s.try_write(data) {
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// One send call, so one TCP segment. Returns how much of `data` was sent.
+async fn send_part(s: &TcpStream, data: &[u8], low_ttl: bool, oob: bool) -> io::Result<usize> {
+    let sock = SockRef::from(s);
+    let v6 = s.peer_addr()?.is_ipv6();
+    let set_ttl = |ttl| if v6 { sock.set_unicast_hops_v6(ttl) } else { s.set_ttl(ttl) };
+    let normal = if v6 { sock.unicast_hops_v6()? } else { s.ttl()? };
+    s.async_io(Interest::WRITABLE, || {
+        if low_ttl {
+            set_ttl(1)?;
+        }
+        let sent = if oob {
+            // the receiver drops the urgent byte, a DPI may keep it in the stream
+            sock.send_out_of_band(&[data, &[0]].concat()).map(|n| n.min(data.len()))
+        } else {
+            s.try_write(data)
+        };
+        if low_ttl {
+            set_ttl(normal)?;
+        }
+        sent
+    })
+    .await
 }
 
 #[cfg(test)]
