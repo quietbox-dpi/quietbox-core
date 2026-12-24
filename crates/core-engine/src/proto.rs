@@ -1,4 +1,4 @@
-//! Split markers and just enough HTTP/TLS parsing to place them.
+//! Split markers and just enough HTTP/TLS parsing to place them, and UDP protocol detection.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum L7 {
@@ -186,8 +186,72 @@ pub fn tls_sni_range(d: &[u8]) -> Option<(usize, usize)> {
     (slen <= elen - 5).then_some((ext + 5, slen))
 }
 
+/// QUIC versions of draft 11 and later, whose Initials all share one layout.
+fn is_quic_version(v: u32) -> bool {
+    match v {
+        1 | 0x709A_50C4 | 0x6B33_43CF => true,        // v1, v2 draft, v2
+        0xFACE_B001 | 0xFACE_B002 | 0xFACE_B00E => true, // Facebook mvfst
+        0x5130_3530 | 0x5430_3530 | 0x5430_3531 => true, // Google Q050, T050, T051
+        _ if v >> 8 == 0xFF_0000 => v as u8 >= 11,    // IETF drafts
+        _ => v & 0x0F0F_0F0F == 0x0A0A_0A0A,          // reserved to force version negotiation
+    }
+}
+
+/// QUIC variable length integer at `at`, and the offset behind it.
+fn varint(d: &[u8], at: usize) -> Option<(u64, usize)> {
+    let first = *d.get(at)?;
+    let end = at + (1 << (first >> 6));
+    let v = d.get(at + 1..end)?.iter().fold(first as u64 & 0x3F, |v, &b| v << 8 | b as u64);
+    Some((v, end))
+}
+
+/// Same rules as `IsQUICInitial` in zapret. Only looks at the header, nothing is decrypted.
+pub fn is_quic_initial(d: &[u8]) -> bool {
+    // clients pad Initials to 1200 bytes, so tiny ones are something else
+    if d.len() < 128 {
+        return false;
+    }
+    let version = u32::from_be_bytes(d[1..5].try_into().unwrap());
+    // long header, fixed bit and packet type; v2 renumbered the types
+    let first = if matches!(version, 0x709A_50C4 | 0x6B33_43CF) { 0xD0 } else { 0xC0 };
+    if !is_quic_version(version) || d[0] & 0xF0 != first {
+        return false;
+    }
+    let end = || {
+        let mut at = 5;
+        for _ in 0..2 {
+            // destination and source connection ids
+            at += 1 + *d.get(at).filter(|&&len| len <= 20)? as usize;
+        }
+        let (token, at) = varint(d, at)?;
+        let at = usize::try_from(token).ok()?.checked_add(at)?;
+        let (len, at) = varint(d, at)?;
+        len.checked_add(at as u64)
+    };
+    // more data may follow: padding or coalesced packets
+    end().is_some_and(|end| end <= d.len() as u64)
+}
+
+/// A bencoded DHT message, `d1...e`.
+pub fn is_dht(d: &[u8]) -> bool {
+    d.len() >= 7 && d.starts_with(b"d1") && d.ends_with(b"e")
+}
+
+/// The other UDP protocols zapret acts on without `--dpi-desync-any-protocol`.
+pub fn is_known_udp(d: &[u8]) -> bool {
+    let wireguard_initiation = d.len() == 148 && d[0] == 1;
+    // the 64 byte address field is still empty in a request
+    let discord_ip_discovery = d.len() == 74 && d.starts_with(&[0, 1, 0, 70]) && d[8..72].iter().all(|&b| b == 0);
+    let stun = d.len() >= 20
+        && d[0] & 0xC0 == 0
+        && d[3] & 3 == 0
+        && d[4..8] == [0x21, 0x12, 0xA4, 0x42]
+        && be16(d, 2).is_some_and(|len| len <= d.len() - 20);
+    wireguard_initiation || is_dht(d) || discord_ip_discovery || stun
+}
+
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::tls_mod::sample_hello;
 
@@ -225,6 +289,55 @@ mod tests {
         assert_eq!(at("sniext", d), None);
     }
 
+    /// A 1200 byte Initial with an 8 byte destination id and a 3 byte token.
+    pub fn sample_quic(version: u32) -> Vec<u8> {
+        let mut d = vec![if matches!(version, 0x709A_50C4 | 0x6B33_43CF) { 0xD3 } else { 0xC3 }];
+        d.extend(version.to_be_bytes());
+        d.extend([8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 3, 9, 9, 9]);
+        d.extend((0x4000 | (1200 - 21u16)).to_be_bytes());
+        d.resize(1200, 0xAB);
+        d
+    }
+
+    #[test]
+    fn quic_initial() {
+        for v in [1, 0x6B33_43CF, 0x709A_50C4, 0xFF00_001D, 0xFF00_000B, 0xFACE_B002, 0x5130_3530, 0x1A2A_3A4A] {
+            assert!(is_quic_initial(&sample_quic(v)), "{v:#x}");
+        }
+        for v in [0, 2, 0xFF00_000A] {
+            assert!(!is_quic_initial(&sample_quic(v)), "{v:#x}");
+        }
+        let with = |at: usize, b: u8| {
+            let mut d = sample_quic(1);
+            d[at] = b;
+            is_quic_initial(&d)
+        };
+        assert!(!with(0, 0x43)); // short header
+        assert!(!with(0, 0xE3)); // Handshake
+        assert!(!with(0, 0xD3)); // 0-RTT in v1, Initial in v2
+        assert!(!with(5, 21)); // connection id too long
+        assert!(!with(15, 0xFF)); // token beyond the end
+        assert!(!with(20, 0xFF)); // payload one datagram too long
+        let d = sample_quic(1);
+        assert!(!is_quic_initial(&d[..1199]) && !is_quic_initial(&d[..100]));
+        assert!(is_quic_initial(&[&d[..], &[0; 50]].concat()));
+    }
+
+    #[test]
+    fn known_udp() {
+        let mut wireguard = [0; 148];
+        wireguard[0] = 1;
+        let mut discord = [0; 74];
+        discord[..8].copy_from_slice(&[0, 1, 0, 70, 1, 2, 3, 4]);
+        let mut stun = [0; 28];
+        stun[..8].copy_from_slice(&[0, 1, 0, 8, 0x21, 0x12, 0xA4, 0x42]);
+        for d in [&wireguard[..], &discord, &stun, b"d1:ad2:id4:abcde"] {
+            assert!(is_known_udp(d));
+            assert!(!is_known_udp(&d[..d.len() - 1]));
+        }
+        assert!(!is_known_udp(b"") && !is_known_udp(&sample_quic(1)));
+    }
+
     #[test]
     fn garbage_never_panics() {
         fastrand::seed(1);
@@ -237,6 +350,16 @@ mod tests {
                     d[i] = fastrand::u8(..);
                 }
             }
+            is_known_udp(&d);
+            let mut q = sample_quic(1);
+            q.truncate(fastrand::usize(..1200));
+            for _ in 0..3 {
+                // the header is where the lengths are
+                if let Some(b) = q.get_mut(fastrand::usize(5..30)) {
+                    *b = fastrand::u8(..);
+                }
+            }
+            is_quic_initial(&q);
             for l7 in [L7::Tls, L7::Http, L7::Unknown] {
                 hostname(&d, l7);
                 for p in ["method+1", "endhost", "midsld", "endsld-3", "sniext+4", "-1"] {

@@ -1,9 +1,12 @@
-//! TCP packet parsing and building.
+//! TCP and UDP packet parsing and building.
 use std::net::IpAddr;
 
 pub const SYN: u16 = 0x02;
 pub const RST: u16 = 0x04;
 pub const ACK: u16 = 0x10;
+
+const TCP: u8 = 6;
+const UDP: u8 = 17;
 
 /// Ways to make the server ignore a fake that the DPI accepts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +43,13 @@ pub struct TcpPacket<'a> {
     data: usize,
 }
 
+/// A parsed UDP/IP packet. Offsets were validated by `parse`.
+#[derive(Clone, Copy)]
+pub struct UdpPacket<'a> {
+    raw: &'a [u8],
+    l4: usize,
+}
+
 /// One segment to build on top of an existing packet's addressing.
 pub struct Segment<'a> {
     pub seq: u32,
@@ -49,42 +59,91 @@ pub struct Segment<'a> {
     pub data: &'a [u8],
 }
 
+/// The packet without trailing link padding, and where its `proto` header starts.
+fn find_l4(raw: &[u8], proto: u8) -> Option<(&[u8], usize)> {
+    let (raw, l4) = match raw.first()? >> 4 {
+        4 if raw.len() >= 20 => {
+            let total = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+            let fragment = u16::from_be_bytes([raw[6], raw[7]]) & 0x3FFF != 0; // MF or offset
+            if raw[9] != proto || fragment {
+                return None;
+            }
+            (raw.get(..total)?, (raw[0] & 15) as usize * 4)
+        }
+        6 if raw.len() >= 40 => {
+            let raw = raw.get(..40 + u16::from_be_bytes([raw[4], raw[5]]) as usize)?;
+            let (mut next, mut at) = (raw[6], 40);
+            // hop-by-hop, routing and destination options; anything else is not plain TCP or UDP
+            while matches!(next, 0 | 43 | 60) {
+                next = *raw.get(at)?;
+                at += 8 + *raw.get(at + 1)? as usize * 8;
+            }
+            if next != proto {
+                return None;
+            }
+            (raw, at)
+        }
+        _ => return None,
+    };
+    (l4 >= 20).then_some((raw, l4))
+}
+
+/// Source and destination of any IP packet, fragments included. Backends need it to send an
+/// `OutPacket`.
+pub fn addrs(raw: &[u8]) -> Option<(IpAddr, IpAddr)> {
+    match raw.first()? >> 4 {
+        4 => {
+            let a = |at: usize| Some(IpAddr::from(<[u8; 4]>::try_from(raw.get(at..at + 4)?).unwrap()));
+            Some((a(12)?, a(16)?))
+        }
+        6 => {
+            let a = |at: usize| Some(IpAddr::from(<[u8; 16]>::try_from(raw.get(at..at + 16)?).unwrap()));
+            Some((a(8)?, a(24)?))
+        }
+        _ => None,
+    }
+}
+
+/// IPv4 identification, 0 for IPv6.
+fn ip_id(raw: &[u8]) -> u16 {
+    if raw[0] >> 4 == 6 { 0 } else { u16::from_be_bytes([raw[4], raw[5]]) }
+}
+
+fn ttl(raw: &[u8]) -> u8 {
+    raw[if raw[0] >> 4 == 6 { 7 } else { 8 }]
+}
+
+/// An IP header between the endpoints of `raw`, without its IP options or extension headers.
+fn ip_header(raw: &[u8], proto: u8, ttl: u8, ip_id: u16, l4_len: usize) -> Option<Vec<u8>> {
+    let mut p;
+    if raw[0] >> 4 == 6 {
+        p = Vec::with_capacity(40 + l4_len);
+        p.extend(&raw[..4]); // version, traffic class, flow label
+        p.extend(u16::try_from(l4_len).ok()?.to_be_bytes());
+        p.extend([proto, ttl]);
+        p.extend(&raw[8..40]);
+    } else {
+        p = Vec::with_capacity(20 + l4_len);
+        p.extend([0x45, raw[1]]);
+        p.extend(u16::try_from(20 + l4_len).ok()?.to_be_bytes());
+        p.extend(ip_id.to_be_bytes());
+        p.extend([raw[6] & 0x40, 0, ttl, proto, 0, 0]); // keep DF only
+        p.extend(&raw[12..20]);
+        fix_ip_checksum(&mut p);
+    }
+    Some(p)
+}
+
 impl<'a> TcpPacket<'a> {
     pub fn parse(raw: &'a [u8]) -> Option<Self> {
-        let (raw, l4) = match raw.first()? >> 4 {
-            4 if raw.len() >= 20 => {
-                let total = u16::from_be_bytes([raw[2], raw[3]]) as usize;
-                let fragment = u16::from_be_bytes([raw[6], raw[7]]) & 0x3FFF != 0; // MF or offset
-                if raw[9] != 6 || fragment {
-                    return None;
-                }
-                (raw.get(..total)?, (raw[0] & 15) as usize * 4)
-            }
-            6 if raw.len() >= 40 => {
-                let raw = raw.get(..40 + u16::from_be_bytes([raw[4], raw[5]]) as usize)?;
-                let (mut next, mut at) = (raw[6], 40);
-                // hop-by-hop, routing and destination options; anything else is not plain TCP
-                while matches!(next, 0 | 43 | 60) {
-                    next = *raw.get(at)?;
-                    at += 8 + *raw.get(at + 1)? as usize * 8;
-                }
-                if next != 6 {
-                    return None;
-                }
-                (raw, at)
-            }
-            _ => return None,
-        };
+        let (raw, l4) = find_l4(raw, TCP)?;
         let hlen = (raw.get(l4 + 12)? >> 4) as usize * 4;
         let data = l4 + hlen;
-        (l4 >= 20 && hlen >= 20 && data <= raw.len()).then_some(TcpPacket { raw, l4, data })
+        (hlen >= 20 && data <= raw.len()).then_some(TcpPacket { raw, l4, data })
     }
 
     fn u32_at(&self, at: usize) -> u32 {
         u32::from_be_bytes(self.raw[at..at + 4].try_into().unwrap())
-    }
-    fn is_v6(&self) -> bool {
-        self.raw[0] >> 4 == 6
     }
     pub fn raw(&self) -> &'a [u8] {
         self.raw
@@ -93,13 +152,7 @@ impl<'a> TcpPacket<'a> {
         &self.raw[self.data..]
     }
     pub fn addrs(&self) -> (IpAddr, IpAddr) {
-        if self.is_v6() {
-            let a = |at: usize| IpAddr::from(<[u8; 16]>::try_from(&self.raw[at..at + 16]).unwrap());
-            (a(8), a(24))
-        } else {
-            let a = |at: usize| IpAddr::from(<[u8; 4]>::try_from(&self.raw[at..at + 4]).unwrap());
-            (a(12), a(16))
-        }
+        addrs(self.raw).expect("validated by parse")
     }
     pub fn ports(&self) -> (u16, u16) {
         let v = self.u32_at(self.l4);
@@ -115,11 +168,11 @@ impl<'a> TcpPacket<'a> {
         u16::from_be_bytes([self.raw[self.l4 + 12] & 15, self.raw[self.l4 + 13]])
     }
     pub fn ttl(&self) -> u8 {
-        self.raw[if self.is_v6() { 7 } else { 8 }]
+        ttl(self.raw)
     }
     /// IPv4 identification, 0 for IPv6.
     pub fn ip_id(&self) -> u16 {
-        if self.is_v6() { 0 } else { u16::from_be_bytes([self.raw[4], self.raw[5]]) }
+        ip_id(self.raw)
     }
     pub fn option(&self, kind: u8) -> Option<&'a [u8]> {
         let mut o = &self.raw[self.l4 + 20..self.data];
@@ -169,22 +222,7 @@ impl<'a> TcpPacket<'a> {
         opts.resize(opts.len().next_multiple_of(4), 1);
 
         let l4_len = 20 + opts.len() + s.data.len();
-        let mut p;
-        if self.is_v6() {
-            p = Vec::with_capacity(40 + l4_len);
-            p.extend(&self.raw[..4]); // version, traffic class, flow label
-            p.extend(u16::try_from(l4_len).ok()?.to_be_bytes());
-            p.extend([6, s.ttl]);
-            p.extend(&self.raw[8..40]);
-        } else {
-            p = Vec::with_capacity(20 + l4_len);
-            p.extend([0x45, self.raw[1]]);
-            p.extend(u16::try_from(20 + l4_len).ok()?.to_be_bytes());
-            p.extend(s.ip_id.to_be_bytes());
-            p.extend([self.raw[6] & 0x40, 0, s.ttl, 6, 0, 0]); // keep DF only
-            p.extend(&self.raw[12..20]);
-            fix_ip_checksum(&mut p);
-        }
+        let mut p = ip_header(self.raw, TCP, s.ttl, s.ip_id, l4_len)?;
         let l4 = p.len();
         p.extend(&self.raw[self.l4..self.l4 + 4]); // ports
         p.extend(seq.to_be_bytes());
@@ -194,7 +232,7 @@ impl<'a> TcpPacket<'a> {
         p.extend([0; 4]);
         p.extend(opts);
         p.extend(s.data);
-        let mut sum = tcp_checksum(&p, l4);
+        let mut sum = l4_checksum(&p, l4, TCP);
         if f.badsum {
             sum ^= fastrand::u16(1..);
         }
@@ -208,6 +246,78 @@ impl<'a> TcpPacket<'a> {
         set_ip_id(&mut p, id);
         p
     }
+}
+
+impl<'a> UdpPacket<'a> {
+    pub fn parse(raw: &'a [u8]) -> Option<Self> {
+        let (raw, l4) = find_l4(raw, UDP)?;
+        // a datagram shorter than the IP payload has UDP options behind it, which `build` would lose
+        let len = u16::from_be_bytes([*raw.get(l4 + 4)?, *raw.get(l4 + 5)?]) as usize;
+        (len >= 8 && l4 + len == raw.len()).then_some(UdpPacket { raw, l4 })
+    }
+
+    pub fn payload(&self) -> &'a [u8] {
+        &self.raw[self.l4 + 8..]
+    }
+    pub fn ttl(&self) -> u8 {
+        ttl(self.raw)
+    }
+    /// IPv4 identification, 0 for IPv6.
+    pub fn ip_id(&self) -> u16 {
+        ip_id(self.raw)
+    }
+
+    /// Builds a new packet with the same endpoints. `None` if it does not fit an IP packet.
+    pub fn build(&self, ttl: u8, ip_id: u16, badsum: bool, data: &[u8]) -> Option<Vec<u8>> {
+        let l4_len = 8 + data.len();
+        let mut p = ip_header(self.raw, UDP, ttl, ip_id, l4_len)?;
+        let l4 = p.len();
+        p.extend(&self.raw[self.l4..self.l4 + 4]); // ports
+        p.extend(u16::try_from(l4_len).ok()?.to_be_bytes());
+        p.extend([0; 2]);
+        p.extend(data);
+        // RFC 768: 0 means "no checksum", so a computed 0 is sent as 0xFFFF
+        let mut sum = match l4_checksum(&p, l4, UDP) {
+            0 => 0xFFFF,
+            sum => sum,
+        };
+        if badsum {
+            // never 0 either: over IPv4 the server would accept that fake
+            sum = std::iter::repeat_with(|| fastrand::u16(1..)).find(|&s| s != sum)?;
+        }
+        p[l4 + 6..l4 + 8].copy_from_slice(&sum.to_be_bytes());
+        Some(p)
+    }
+}
+
+/// Splits a packet made by `build` into two IP fragments, `pos` bytes after the IP header.
+/// `None` if `pos` is not a multiple of 8 inside the IP payload.
+pub(crate) fn fragment(p: &[u8], pos: usize, id: u16) -> Option<[Vec<u8>; 2]> {
+    let v6 = p[0] >> 4 == 6;
+    let (header, body) = p.split_at(if v6 { 40 } else { 20 });
+    if pos == 0 || pos % 8 != 0 || pos >= body.len() {
+        return None;
+    }
+    let id32 = fastrand::u32(1..); // IPv6 has its own, wider id
+    Some([(0, &body[..pos], true), (pos as u16, &body[pos..], false)].map(|(offset, part, more)| {
+        let mut f = header.to_vec();
+        if v6 {
+            f[4..6].copy_from_slice(&(8 + part.len() as u16).to_be_bytes());
+            f[6] = 44; // fragment header
+            f.extend([p[6], 0]);
+            // the offset is in units of 8 bytes above 3 flag bits, which equals the byte offset
+            f.extend((offset | more as u16).to_be_bytes());
+            f.extend(id32.to_be_bytes());
+        } else {
+            f[2..4].copy_from_slice(&(20 + part.len() as u16).to_be_bytes());
+            f[4..6].copy_from_slice(&id.to_be_bytes());
+            // also clears DF
+            f[6..8].copy_from_slice(&((offset / 8) | ((more as u16) << 13)).to_be_bytes());
+            fix_ip_checksum(&mut f);
+        }
+        f.extend(part);
+        f
+    }))
 }
 
 /// Changes the IPv4 identification in place; no-op for IPv6.
@@ -236,16 +346,17 @@ fn fold(mut s: u64) -> u16 {
     s as u16
 }
 
-/// TCP checksum over the pseudo header; the stored checksum field counts as data.
-fn tcp_checksum(p: &[u8], l4: usize) -> u16 {
+/// TCP or UDP checksum over the pseudo header; the stored checksum field counts as data.
+fn l4_checksum(p: &[u8], l4: usize, proto: u8) -> u16 {
     let addrs = if p[0] >> 4 == 6 { &p[8..40] } else { &p[12..20] };
-    !fold(sum_words(addrs) + sum_words(&p[l4..]) + 6 + (p.len() - l4) as u64)
+    !fold(sum_words(addrs) + sum_words(&p[l4..]) + proto as u64 + (p.len() - l4) as u64)
 }
 
 /// Checks the IPv4 header checksum too.
 pub fn checksums_ok(p: &[u8]) -> bool {
-    TcpPacket::parse(p).is_some_and(|t| {
-        tcp_checksum(t.raw, t.l4) == 0 && (t.is_v6() || fold(sum_words(&t.raw[..(t.raw[0] & 15) as usize * 4])) == 0xFFFF)
+    let tcp = TcpPacket::parse(p).map(|t| (t.raw, t.l4, TCP));
+    tcp.or_else(|| UdpPacket::parse(p).map(|u| (u.raw, u.l4, UDP))).is_some_and(|(raw, l4, proto)| {
+        l4_checksum(raw, l4, proto) == 0 && (raw[0] >> 4 == 6 || fold(sum_words(&raw[..(raw[0] & 15) as usize * 4])) == 0xFFFF)
     })
 }
 
@@ -275,9 +386,83 @@ pub mod tests {
         p.extend(1_000_000u32.to_be_bytes());
         p.extend([0x80, 0x18, 1, 0xF6, 0, 0, 0, 0, 1, 1, 8, 10, 0, 0x20, 0, 0, 0, 0, 0, 9]);
         p.extend(data);
-        let s = tcp_checksum(&p, at);
+        let s = l4_checksum(&p, at, TCP);
         p[at + 16..at + 18].copy_from_slice(&s.to_be_bytes());
         p
+    }
+
+    /// A client packet to port 443.
+    pub fn sample_udp(v6: bool, data: &[u8]) -> Vec<u8> {
+        let len = (8 + data.len()) as u16;
+        let mut p = ip_header(&sample(v6, 0, b""), UDP, 64, 0x1234, len as usize).unwrap();
+        let at = p.len();
+        p.extend([0xC0, 0x00, 0x01, 0xBB]);
+        p.extend(len.to_be_bytes());
+        p.extend([0, 0]);
+        p.extend(data);
+        let s = l4_checksum(&p, at, UDP);
+        p[at + 6..at + 8].copy_from_slice(&s.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn udp_parse_and_rebuild() {
+        // the checksum written by hand: 0a00+0001+0102+0304 +11+0a +c000+01bb+000a+6869, inverted
+        assert_eq!(sample_udp(false, b"hi")[26..28], [0xC7, 0xAE]);
+        for v6 in [false, true] {
+            for data in [&b"hello"[..], b"", b"even"] {
+                let mut raw = sample_udp(v6, data);
+                let good = raw.clone();
+                let l4 = raw.len() - data.len() - 8;
+                // offloading leaves an unfinished checksum, rebuilding must complete it
+                raw[l4 + 6] ^= 0x55;
+                assert!(checksums_ok(&good) && !checksums_ok(&raw));
+                raw.extend([0; 3]); // link padding
+                let p = UdpPacket::parse(&raw).unwrap();
+                assert_eq!((p.payload(), p.ttl(), p.ip_id()), (data, 64, if v6 { 0 } else { 0x1234 }));
+                assert_eq!(p.build(64, p.ip_id(), false, data).unwrap(), good);
+                assert!(!checksums_ok(&p.build(64, 1, true, data).unwrap()));
+                assert!(p.build(64, 1, false, &[0; 65535]).is_none());
+                assert!(TcpPacket::parse(&good).is_none());
+
+                raw[l4 + 5] -= 1; // UDP length no longer fills the packet
+                assert!(UdpPacket::parse(&raw).is_none());
+            }
+        }
+        assert!(UdpPacket::parse(&sample(false, 1, b"x")).is_none());
+    }
+
+    #[test]
+    fn udp_checksum_is_never_zero() {
+        for v6 in [false, true] {
+            let raw = sample_udp(v6, &[0, 0]);
+            let at = raw.len() - 4;
+            // adding the checksum to the data makes the new one 0
+            let data = [raw[at], raw[at + 1]];
+            let p = UdpPacket::parse(&raw).unwrap();
+            let b = p.build(64, 1, false, &data).unwrap();
+            assert_eq!(b[at..at + 2], [0xFF, 0xFF]);
+            assert!(checksums_ok(&b));
+        }
+    }
+
+    #[test]
+    fn fragments() {
+        let raw = sample_udp(false, &[7; 100]);
+        let [a, b] = fragment(&raw, 16, 0x4321).unwrap();
+        assert_eq!((&a[2..8], &b[2..8]), (&[0, 36, 0x43, 0x21, 0x20, 0][..], &[0, 112, 0x43, 0x21, 0, 2][..]));
+        assert!([&a, &b].iter().all(|f| fold(sum_words(&f[..20])) == 0xFFFF));
+        assert_eq!([&a[20..], &b[20..]].concat(), raw[20..]);
+
+        let raw = sample_udp(true, &[7; 100]);
+        let [a, b] = fragment(&raw, 16, 0).unwrap();
+        assert_eq!((&a[4..7], &b[4..7]), (&[0, 24, 44][..], &[0, 100, 44][..]));
+        assert_eq!((&a[40..44], &b[40..44]), (&[UDP, 0, 0, 1][..], &[UDP, 0, 0, 16][..]));
+        assert!(a[44..48] == b[44..48] && a[44..48] != [0; 4]);
+        assert_eq!([&a[48..], &b[48..]].concat(), raw[40..]);
+
+        assert_eq!(addrs(&b), addrs(&raw));
+        assert!([0, 12, 108, 112].iter().all(|&pos| fragment(&raw, pos, 1).is_none()));
     }
 
     #[test]
@@ -315,8 +500,9 @@ pub mod tests {
     fn malformed_input() {
         fastrand::seed(2);
         for v6 in [false, true] {
-            let good = sample(v6, 1, b"data");
-            for _ in 0..50_000 {
+            let good = [sample(v6, 1, b"data"), sample_udp(v6, b"data")];
+            for i in 0..100_000 {
+                let good = &good[i % 2];
                 let mut b = good[..fastrand::usize(..=good.len())].to_vec();
                 for _ in 0..3 {
                     if !b.is_empty() {
@@ -328,6 +514,10 @@ pub mod tests {
                     p.option(8);
                     p.payload();
                 }
+                if let Some(p) = UdpPacket::parse(&b) {
+                    p.build(p.ttl(), p.ip_id(), false, p.payload()).unwrap();
+                }
+                addrs(&b);
             }
         }
     }
