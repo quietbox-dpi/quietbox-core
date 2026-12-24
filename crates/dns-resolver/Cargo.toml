@@ -1,0 +1,11 @@
+[package]
+name = "dns-resolver"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hickory-proto = "0.26"
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider"] }
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true

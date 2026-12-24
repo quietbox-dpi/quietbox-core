@@ -1,0 +1,10 @@
+[package]
+name = "blockcheck"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core-engine.workspace = true
+dns-resolver.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true

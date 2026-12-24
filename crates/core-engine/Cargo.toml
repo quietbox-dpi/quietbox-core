@@ -1,0 +1,11 @@
+[package]
+name = "core-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fastrand = "2"
+serde.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+toml.workspace = true
