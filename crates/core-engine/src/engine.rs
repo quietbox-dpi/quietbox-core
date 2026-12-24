@@ -353,7 +353,7 @@ mod tests {
         buf.into_iter().map(|b| b.expect("gap in stream")).collect()
     }
 
-    /// Sends `req` in packets of `mss` and returns the injected packets.
+    /// Returns the injected packets.
     fn run(e: &mut Engine, req: &[u8], mss: usize, v6: bool) -> Vec<OutPacket> {
         let mut out = vec![];
         for (i, c) in req.chunks(mss).enumerate() {

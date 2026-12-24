@@ -121,7 +121,6 @@ impl<'a> TcpPacket<'a> {
     pub fn ip_id(&self) -> u16 {
         if self.is_v6() { 0 } else { u16::from_be_bytes([self.raw[4], self.raw[5]]) }
     }
-    /// Body of a TCP option.
     pub fn option(&self, kind: u8) -> Option<&'a [u8]> {
         let mut o = &self.raw[self.l4 + 20..self.data];
         loop {
@@ -243,7 +242,7 @@ fn tcp_checksum(p: &[u8], l4: usize) -> u16 {
     !fold(sum_words(addrs) + sum_words(&p[l4..]) + 6 + (p.len() - l4) as u64)
 }
 
-/// True if both checksums of a packet are right.
+/// Checks the IPv4 header checksum too.
 pub fn checksums_ok(p: &[u8]) -> bool {
     TcpPacket::parse(p).is_some_and(|t| {
         tcp_checksum(t.raw, t.l4) == 0 && (t.is_v6() || fold(sum_words(&t.raw[..(t.raw[0] & 15) as usize * 4])) == 0xFFFF)

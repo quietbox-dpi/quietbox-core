@@ -1,11 +1,11 @@
-//! Runs the DNS benchmark and the proxy blockcheck from a terminal.
+//! Runs the DNS benchmark and the proxy blockcheck for the domains given as arguments.
 use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let mut domains: Vec<String> = std::env::args().skip(1).collect();
+    let domains: Vec<String> = std::env::args().skip(1).collect();
     if domains.is_empty() {
-        domains = core_engine::config::Config::default().test_domains;
+        return Err(std::io::Error::other("usage: scan DOMAIN..."));
     }
     let servers = dns_resolver::preset_specs().iter().map(|s| Arc::new(s.parse().unwrap())).collect();
     let results = dns_resolver::benchmark(servers, &domains).await;

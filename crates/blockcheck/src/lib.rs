@@ -112,30 +112,6 @@ impl Report {
     pub fn blocked(&self) -> usize {
         self.baseline.iter().filter(|b| b.1.is_dpi()).count()
     }
-
-    /// A profile for the opened domains and the other domains those sites load from.
-    pub fn profile(&self, name: &str) -> Option<Profile> {
-        let (strategy, opened) = self.winner.as_ref()?;
-        let mut domains = opened.clone();
-        for d in opened {
-            for r in related(d).iter().map(|r| r.to_string()) {
-                if !domains.contains(&r) {
-                    domains.push(r);
-                }
-            }
-        }
-        Some(Profile { name: name.into(), strategy: strategy.clone(), domains })
-    }
-}
-
-fn related(domain: &str) -> &'static [&'static str] {
-    match domain {
-        "discord.com" => &["discordapp.com", "discordapp.net", "discord.gg", "discord.media", "discordcdn.com"],
-        "roblox.com" => &["rbxcdn.com"],
-        "itch.io" => &["itch.zone"],
-        "newgrounds.com" => &["ngfiles.com"],
-        _ => &[],
-    }
 }
 
 /// Probes every domain, then tries `candidates` on the blocked ones until one opens all of them.
@@ -258,13 +234,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_from_report() {
-        let s: Strategy = "--split-pos=2".parse().unwrap();
-        let mut r = Report { baseline: vec![("discord.com".into(), Status::Reset), ("a.com".into(), Status::ConnectFailed)], winner: None };
-        assert!(r.profile("x").is_none());
+    fn counts_only_inspection_as_blocked() {
+        let r = Report { baseline: vec![("discord.com".into(), Status::Reset), ("a.com".into(), Status::ConnectFailed), ("b.com".into(), Status::Ok)], winner: None };
         assert_eq!(r.blocked(), 1);
-        r.winner = Some((s, vec!["discord.com".into()]));
-        let p = r.profile("x").unwrap();
-        assert!(p.matches("gateway.discord.gg") && !p.matches("a.com"));
     }
 }
