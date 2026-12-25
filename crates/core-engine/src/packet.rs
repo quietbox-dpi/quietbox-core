@@ -1,6 +1,7 @@
 //! TCP and UDP packet parsing and building.
 use std::net::IpAddr;
 
+pub const FIN: u16 = 0x01;
 pub const SYN: u16 = 0x02;
 pub const RST: u16 = 0x04;
 pub const ACK: u16 = 0x10;
@@ -33,6 +34,16 @@ impl Default for Fooling {
         }
     }
 }
+
+impl Fooling {
+    /// Whether the server ignores a fake built from `p`. `ts` changes nothing on a connection without
+    /// timestamps, the default on Windows, and the server would take the fake for real data.
+    pub fn protects(&self, p: &TcpPacket) -> bool {
+        let badseq = self.badseq && (self.badseq_increment != 0 || self.badseq_ack_increment != 0);
+        self.md5sig || self.badsum || badseq || self.datanoack || (self.ts && p.timestamps().is_some())
+    }
+}
+
 const TS_INCREMENT: i32 = -600_000;
 
 /// A parsed TCP/IP packet. Offsets were validated by `parse`.
@@ -56,6 +67,8 @@ pub struct Segment<'a> {
     pub ttl: u8,
     pub ip_id: u16,
     pub fooling: Option<&'a Fooling>,
+    /// Ends where the original ends. Only then a FIN is kept: the server closes at the first one.
+    pub last: bool,
     pub data: &'a [u8],
 }
 
@@ -192,6 +205,10 @@ impl<'a> TcpPacket<'a> {
         }
     }
 
+    fn timestamps(&self) -> Option<&'a [u8]> {
+        self.option(8).filter(|t| t.len() == 8)
+    }
+
     /// Builds a new packet with the same endpoints. TCP options other than timestamps are not
     /// kept. `None` if the result does not fit an IP packet.
     pub fn build(&self, s: &Segment) -> Option<Vec<u8>> {
@@ -203,6 +220,9 @@ impl<'a> TcpPacket<'a> {
             seq = seq.wrapping_add_signed(f.badseq_increment);
             ack = ack.wrapping_add_signed(f.badseq_ack_increment);
         }
+        if !s.last {
+            flags &= !FIN;
+        }
         if f.datanoack && flags & (SYN | RST) == 0 && !s.data.is_empty() {
             flags &= !ACK;
         }
@@ -210,7 +230,7 @@ impl<'a> TcpPacket<'a> {
             opts.extend([19, 18]);
             opts.extend(std::iter::repeat_with(|| fastrand::u8(..)).take(16));
         }
-        if let Some(ts) = self.option(8).filter(|t| t.len() == 8) {
+        if let Some(ts) = self.timestamps() {
             let mut val = u32::from_be_bytes(ts[..4].try_into().unwrap());
             if f.ts {
                 val = val.wrapping_add_signed(TS_INCREMENT);
@@ -240,6 +260,18 @@ impl<'a> TcpPacket<'a> {
         Some(p)
     }
 
+    /// Copy of the packet with its checksums completed, which offloading may have left unfinished.
+    pub fn with_checksums(&self) -> Vec<u8> {
+        let mut p = self.raw.to_vec();
+        if p[0] >> 4 == 4 {
+            fix_ip_checksum(&mut p);
+        }
+        p[self.l4 + 16..self.l4 + 18].fill(0);
+        let sum = l4_checksum(&p, self.l4, TCP);
+        p[self.l4 + 16..self.l4 + 18].copy_from_slice(&sum.to_be_bytes());
+        p
+    }
+
     /// Copy of the packet with another IPv4 identification.
     pub fn with_ip_id(&self, id: u16) -> Vec<u8> {
         let mut p = self.raw.to_vec();
@@ -258,6 +290,13 @@ impl<'a> UdpPacket<'a> {
 
     pub fn payload(&self) -> &'a [u8] {
         &self.raw[self.l4 + 8..]
+    }
+    pub fn addrs(&self) -> (IpAddr, IpAddr) {
+        addrs(self.raw).expect("validated by parse")
+    }
+    pub fn ports(&self) -> (u16, u16) {
+        let port = |at: usize| u16::from_be_bytes([self.raw[at], self.raw[at + 1]]);
+        (port(self.l4), port(self.l4 + 2))
     }
     pub fn ttl(&self) -> u8 {
         ttl(self.raw)
@@ -472,7 +511,7 @@ pub mod tests {
             assert!(checksums_ok(&raw));
             let p = TcpPacket::parse(&raw).unwrap();
             assert_eq!((p.ports(), p.seq(), p.ack(), p.ttl(), p.payload()), ((49152, 443), 5000, 1_000_000, 64, &b"hello"[..]));
-            let b = p.build(&Segment { seq: 5000, ttl: 64, ip_id: p.ip_id(), fooling: None, data: b"hello" }).unwrap();
+            let b = p.build(&Segment { seq: 5000, ttl: 64, ip_id: p.ip_id(), fooling: None, last: true, data: b"hello" }).unwrap();
             assert!(checksums_ok(&b));
             let q = TcpPacket::parse(&b).unwrap();
             assert_eq!((q.addrs(), q.ports(), q.flags(), q.option(8), q.payload()), (p.addrs(), p.ports(), p.flags(), p.option(8), p.payload()));
@@ -483,7 +522,7 @@ pub mod tests {
     fn fooling() {
         let raw = sample(false, 5000, b"x");
         let p = TcpPacket::parse(&raw).unwrap();
-        let mk = |f: Fooling| p.build(&Segment { seq: 5000, ttl: 3, ip_id: 1, fooling: Some(&f), data: b"fake" }).unwrap();
+        let mk = |f: Fooling| p.build(&Segment { seq: 5000, ttl: 3, ip_id: 1, fooling: Some(&f), last: false, data: b"fake" }).unwrap();
         let b = mk(Fooling { badsum: true, ..Default::default() });
         assert!(!checksums_ok(&b));
         let b = mk(Fooling { md5sig: true, badseq: true, ts: true, datanoack: true, ..Default::default() });
