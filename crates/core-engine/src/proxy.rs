@@ -1,7 +1,7 @@
 //! Local SOCKS5/HTTP proxy that desyncs the first client message of every connection.
 //! Needs no privileges.
-use crate::{config::Profile, proto, stream};
-use std::{future::Future, io, net::{IpAddr, SocketAddr}, pin::Pin, sync::Arc, time::Duration};
+use crate::{config::Profile, net, proto, stream};
+use std::{collections::VecDeque, future::Future, io, net::{IpAddr, SocketAddr}, pin::Pin, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
@@ -14,6 +14,20 @@ pub type Resolve = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = io::Result<
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEAD: usize = 16 * 1024;
+
+const MAX_LOG: usize = 12;
+static LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// What became of the latest connections, newest first. Kept in memory only.
+pub fn recent() -> Vec<String> {
+    LOG.lock().unwrap().iter().cloned().collect()
+}
+
+fn log(line: String) {
+    let mut log = LOG.lock().unwrap();
+    log.push_front(line);
+    log.truncate(MAX_LOG);
+}
 
 fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
@@ -42,7 +56,7 @@ async fn handle(mut client: TcpStream, profile: &Profile, resolve: &Resolve) -> 
     client.set_nodelay(true)?;
     let mut first = [0];
     timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut first)).await??;
-    let (remote, early) = if first[0] == 5 {
+    let (target, remote, early) = if first[0] == 5 {
         let (host, port) = timeout(HANDSHAKE_TIMEOUT, socks_request(&mut client)).await??;
         let remote = dial(&host, port, resolve).await;
         let code = match &remote {
@@ -51,7 +65,7 @@ async fn handle(mut client: TcpStream, profile: &Profile, resolve: &Resolve) -> 
             Err(_) => 4,
         };
         client.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        (remote?, vec![])
+        (format!("{host}:{port}"), remote?, vec![])
     } else {
         let req = timeout(HANDSHAKE_TIMEOUT, http_request(&mut client, first[0])).await??;
         match dial(&req.host, req.port, resolve).await {
@@ -59,7 +73,7 @@ async fn handle(mut client: TcpStream, profile: &Profile, resolve: &Resolve) -> 
                 if req.connect {
                     client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
                 }
-                (r, req.early)
+                (format!("{}:{}", req.host, req.port), r, req.early)
             }
             Err(e) => {
                 client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
@@ -75,21 +89,40 @@ async fn handle(mut client: TcpStream, profile: &Profile, resolve: &Resolve) -> 
         tokio::io::copy(&mut cr, &mut rw).await?;
         rw.shutdown().await
     };
+    let answered = AtomicBool::new(false);
     let down = async {
+        let mut byte = [0];
+        if rr.peek(&mut byte).await? > 0 {
+            answered.store(true, Ordering::Relaxed);
+            // 0x16 is a TLS handshake, 0x15 a TLS alert, 0x48 plain HTTP
+            log(format!("{target}: answered {:#04x}", byte[0]));
+        }
         tokio::io::copy(&mut rr, &mut cw).await?;
         cw.shutdown().await
     };
-    tokio::try_join!(up, down).map(|_| ())
+    let result = tokio::try_join!(up, down).map(|_| ());
+    if !answered.load(Ordering::Relaxed) {
+        log(format!("{target}: no answer{}", result.as_ref().err().map(|e| format!(", {e}")).unwrap_or_default()));
+    }
+    result
 }
 
 async fn dial(host: &str, port: u16, resolve: &Resolve) -> io::Result<TcpStream> {
+    let result = try_dial(host, port, resolve).await;
+    if let Err(e) = &result {
+        log(format!("{host}:{port}: {e}"));
+    }
+    result
+}
+
+async fn try_dial(host: &str, port: u16, resolve: &Resolve) -> io::Result<TcpStream> {
     let ips = match host.parse() {
         Ok(ip) => vec![ip],
-        Err(_) => resolve(host.to_string()).await?,
+        Err(_) => resolve(host.to_string()).await.map_err(|e| io::Error::new(e.kind(), format!("DNS: {e}")))?,
     };
     let mut last = io::Error::new(io::ErrorKind::NotFound, "host has no address");
     for ip in ips {
-        match timeout(CONNECT_TIMEOUT, TcpStream::connect(SocketAddr::new(ip, port))).await {
+        match timeout(CONNECT_TIMEOUT, net::connect(SocketAddr::new(ip, port))).await {
             Ok(Ok(s)) => return s.set_nodelay(true).map(|_| s),
             Ok(Err(e)) => last = e,
             Err(e) => last = e.into(),
@@ -242,6 +275,13 @@ mod tests {
         }
         let (_, got) = through("--tlsrec=midsld", socks, 12, &hello).await;
         assert_eq!(got.len(), hello.len() + 5);
+    }
+
+    #[tokio::test]
+    async fn failures_are_logged() {
+        let resolve: Resolve = Arc::new(|_| Box::pin(async { Err(bad("unknown")) }));
+        assert!(dial("nowhere.test", 443, &resolve).await.is_err());
+        assert!(recent().iter().any(|l| l == "nowhere.test:443: DNS: unknown"));
     }
 
     #[tokio::test]

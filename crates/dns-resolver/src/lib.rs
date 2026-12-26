@@ -6,6 +6,7 @@ mod stub;
 pub use bench::{BenchResult, benchmark, recommend};
 pub use stub::Stub;
 
+use core_engine::net;
 use hickory_proto::{
     op::{Message, Query, ResponseCode},
     rr::{Name, RecordType},
@@ -77,7 +78,13 @@ impl FromStr for Server {
             reqwest::Url::parse(&spec).map_err(|e| format!("invalid DoH address: {e}"))?;
             let mut tls = TLS.clone();
             tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            let client = reqwest::Client::builder()
+            let client = reqwest::Client::builder();
+            #[cfg(any(target_os = "ios", target_os = "macos", target_os = "linux", target_os = "android"))]
+            let client = match net::interface() {
+                Some((name, _)) => client.interface(&name),
+                None => client,
+            };
+            let client = client
                 .tls_backend_preconfigured(tls)
                 .no_proxy()
                 .dns_resolver(Bootstrap)
@@ -147,8 +154,14 @@ impl Server {
                         return Ok(r);
                     }
                     let ips = bootstrap(host.clone()).await?;
-                    let addrs: Vec<_> = ips.into_iter().map(|ip| SocketAddr::new(ip, *port)).collect();
-                    let tcp = TcpStream::connect(&addrs[..]).await?;
+                    let mut tcp = Err(io::ErrorKind::NotFound.into());
+                    for ip in ips {
+                        tcp = net::connect(SocketAddr::new(ip, *port)).await;
+                        if tcp.is_ok() {
+                            break;
+                        }
+                    }
+                    let tcp = tcp?;
                     tcp.set_nodelay(true)?;
                     let name = ServerName::try_from(host.clone()).map_err(invalid)?;
                     let mut c = Box::new(TlsConnector::from(Arc::new(TLS.clone())).connect(name, tcp).await?);
@@ -190,14 +203,14 @@ impl Server {
 /// Finds a DNS server given by name through the presets. The system resolver may be poisoned, or
 /// may itself be using that server.
 fn bootstrap(host: String) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send>> {
-    static SERVERS: LazyLock<Vec<Server>> =
-        LazyLock::new(|| PRESETS.iter().map(|(_, ip)| format!("https://{ip}/dns-query").parse().expect("valid preset")).collect());
     Box::pin(async move {
         if let Ok(ip) = host.parse() {
             return Ok(vec![ip]);
         }
         let mut last = io::ErrorKind::NotFound.into();
-        for s in SERVERS.iter() {
+        for (_, ip) in PRESETS {
+            // not kept: the interface may change
+            let s: Server = format!("https://{ip}/dns-query").parse().expect("valid preset");
             match s.lookup(&host).await {
                 Ok(ips) => return Ok(ips),
                 Err(e) => last = e,
@@ -253,6 +266,7 @@ async fn framed(s: &mut (impl AsyncRead + AsyncWrite + Unpin), query: &[u8]) -> 
 async fn plain(addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
     let local: SocketAddr = if addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
     let s = UdpSocket::bind(local).await?;
+    net::bind(&s, addr)?;
     s.connect(addr).await?;
     s.send(query).await?;
     let mut buf = vec![0; 0xFFFF];
@@ -260,7 +274,7 @@ async fn plain(addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
         let n = s.recv(&mut buf).await?;
         if n >= 12 && buf[..2] == query[..2] {
             if buf[2] & 2 != 0 {
-                return framed(&mut TcpStream::connect(addr).await?, query).await; // truncated
+                return framed(&mut net::connect(addr).await?, query).await; // truncated
             }
             buf.truncate(n);
             return Ok(buf);

@@ -173,6 +173,7 @@ dependencies = [
 name = "dns-resolver"
 version = "0.1.0"
 dependencies = [
+ "core-engine",
  "hickory-proto",
  "reqwest",
  "tokio",

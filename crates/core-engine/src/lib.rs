@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod net;
 pub mod packet;
 pub mod proto;
 pub mod proxy;

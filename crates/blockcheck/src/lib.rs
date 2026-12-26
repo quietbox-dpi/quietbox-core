@@ -206,7 +206,7 @@ pub async fn probe(host: &str, ips: &[IpAddr], route: Route) -> Status {
 
 async fn connect(addr: SocketAddr, route: Route) -> io::Result<TcpStream> {
     let Route::Socks(proxy) = route else {
-        let s = TcpStream::connect(addr).await?;
+        let s = core_engine::net::connect(addr).await?;
         return s.set_nodelay(true).map(|_| s);
     };
     let mut s = TcpStream::connect(proxy).await?;
