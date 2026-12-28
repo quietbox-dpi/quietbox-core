@@ -10,15 +10,18 @@ fn parse(list: Vec<String>) -> Vec<Strategy> {
 /// For the local proxy.
 pub fn stream_candidates() -> Vec<Strategy> {
     // Only Linux kernels resend an urgent byte correctly after the first copy expired.
-    let modes: &[&str] = if cfg!(any(target_os = "linux", target_os = "android")) { &["", " --disorder", " --oob", " --oob --disorder"] } else { &["", " --disorder", " --oob"] };
+    let disorder: &[&str] = if cfg!(any(target_os = "linux", target_os = "android")) { &[" --disorder", " --oob --disorder"] } else { &[" --disorder"] };
     let mut v = vec![];
-    for mode in modes {
-        v.extend(CUTS.iter().map(|c| format!("--split-pos={c}{mode}")));
-    }
-    for mode in modes {
-        v.push(format!("--tlsrec=midsld{mode}"));
-        for rec in ["sniext+1", "sniext+4"] {
-            v.extend(["midsld", "1,midsld"].iter().map(|c| format!("--tlsrec={rec} --split-pos={c}{mode}")));
+    // Disorder last: every connection waits for the kernel to resend the expired part.
+    for modes in [&["", " --oob"], disorder] {
+        for mode in modes {
+            v.extend(CUTS.iter().map(|c| format!("--split-pos={c}{mode}")));
+        }
+        for mode in modes {
+            v.push(format!("--tlsrec=midsld{mode}"));
+            for rec in ["sniext+1", "sniext+4"] {
+                v.extend(["midsld", "1,midsld"].iter().map(|c| format!("--tlsrec={rec} --split-pos={c}{mode}")));
+            }
         }
     }
     parse(v)
@@ -67,6 +70,11 @@ mod tests {
     fn all_valid() {
         assert!(super::stream_candidates().iter().all(|s| matches!(s.kind, Kind::Stream(_))));
         assert!(super::packet_candidates().iter().all(|s| matches!(s.kind, Kind::Packet(_))));
+    }
+
+    #[test]
+    fn disorder_comes_last() {
+        assert!(super::stream_candidates().iter().map(|s| s.to_string().contains("--disorder")).is_sorted());
     }
 
     #[test]
