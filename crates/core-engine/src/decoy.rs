@@ -20,7 +20,8 @@ pub async fn send(s: &TcpStream, decoy: &[u8], real: &[u8], low: u32) -> io::Res
     set_ttl(s, low)?;
     let mut sent = 0;
     while sent < decoy.len() as u64 {
-        if sendfile(s, &file, Some(&mut sent), decoy.len() - sent as usize)? == 0 {
+        let left = decoy.len() - sent as usize;
+        if sendfile(s, &file, Some(&mut sent), left)? == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
     }
