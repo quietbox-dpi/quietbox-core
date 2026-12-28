@@ -11,16 +11,16 @@ use hickory_proto::{
     op::{Message, Query, ResponseCode},
     rr::{Name, RecordType},
 };
-use std::{io, net::{IpAddr, SocketAddr}, pin::Pin, str::FromStr, sync::{Arc, LazyLock}, time::Duration};
+use std::{io, net::{IpAddr, SocketAddr}, pin::Pin, str::FromStr, sync::{Arc, LazyLock, Mutex}, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
-    sync::Mutex,
     time::timeout,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream, rustls::{self, pki_types::ServerName}};
 
 const TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_IDLE: usize = 8;
 
 /// Addressed by IP so neither a bootstrap lookup nor a server name can be blocked.
 pub const PRESETS: [(&str, &str); 4] =
@@ -51,8 +51,9 @@ pub enum Protocol {
 
 enum Transport {
     Https { url: String, client: reqwest::Client },
-    // shortcut: one query at a time per DoT connection, add pipelining if DoT gets heavy use
-    Tls { host: String, port: u16, conn: Mutex<Option<Box<TlsStream<TcpStream>>>> },
+    /// `idle` holds open connections, each used by one query at a time: queueing on a single one
+    /// adds a round trip per waiting query.
+    Tls { host: String, port: u16, idle: Mutex<Vec<TlsStream<TcpStream>>> },
     Plain(SocketAddr),
 }
 
@@ -101,7 +102,7 @@ impl FromStr for Server {
                 },
             };
             ServerName::try_from(host.clone()).map_err(|_| "invalid DoT host")?;
-            Transport::Tls { host, port, conn: Mutex::new(None) }
+            Transport::Tls { host, port, idle: Mutex::default() }
         } else {
             Transport::Plain(parse_addr(&spec, 53).ok_or("expected https://…, tls://… or an IP address")?)
         };
@@ -144,13 +145,19 @@ impl Server {
         let answer = timeout(TIMEOUT, async {
             match &self.transport {
                 Transport::Https { url, client } => https(client, url, query).await,
-                Transport::Tls { host, port, conn } => {
-                    let mut conn = conn.lock().await;
+                Transport::Tls { host, port, idle } => {
+                    let keep = |c| {
+                        let mut idle = idle.lock().unwrap();
+                        if idle.len() < MAX_IDLE {
+                            idle.push(c);
+                        }
+                    };
+                    let kept = idle.lock().unwrap().pop();
                     // taken out: a cancelled or failed exchange must not leave a desynchronised stream
-                    if let Some(mut c) = conn.take()
-                        && let Ok(r) = framed(&mut *c, query).await
+                    if let Some(mut c) = kept
+                        && let Ok(r) = framed(&mut c, query).await
                     {
-                        *conn = Some(c);
+                        keep(c);
                         return Ok(r);
                     }
                     let ips = bootstrap(host.clone()).await?;
@@ -164,9 +171,9 @@ impl Server {
                     let tcp = tcp?;
                     tcp.set_nodelay(true)?;
                     let name = ServerName::try_from(host.clone()).map_err(invalid)?;
-                    let mut c = Box::new(TlsConnector::from(Arc::new(TLS.clone())).connect(name, tcp).await?);
-                    let r = framed(&mut *c, query).await?;
-                    *conn = Some(c);
+                    let mut c = TlsConnector::from(Arc::new(TLS.clone())).connect(name, tcp).await?;
+                    let r = framed(&mut c, query).await?;
+                    keep(c);
                     Ok(r)
                 }
                 Transport::Plain(addr) => plain(*addr, query).await,
