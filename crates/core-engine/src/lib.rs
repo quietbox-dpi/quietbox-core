@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod decoy;
 pub mod engine;
 pub mod net;
 pub mod packet;

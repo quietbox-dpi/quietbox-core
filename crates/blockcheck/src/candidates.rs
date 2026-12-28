@@ -22,6 +22,10 @@ pub fn stream_candidates() -> Vec<Strategy> {
             v.extend(["midsld", "1,midsld"].iter().map(|c| format!("--tlsrec={rec} --split-pos={c}{mode}")));
         }
     }
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        // the decoy has to pass the DPI and expire before the server
+        v.extend((2..=10).map(|ttl| format!("--fake-ttl={ttl}")));
+    }
     parse(v)
 }
 

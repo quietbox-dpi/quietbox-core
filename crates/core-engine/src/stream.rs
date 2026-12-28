@@ -1,8 +1,9 @@
 //! Desync for ordinary sockets: how to cut and send the first message of a connection.
 use crate::{
     config::Profile,
-    proto::{self, L7},
+    proto::{self, L7, Marker, Pos},
     strategy::{Kind, StreamStrategy},
+    tls_mod::random_host,
 };
 use socket2::SockRef;
 use std::io;
@@ -38,19 +39,51 @@ pub async fn send_first(remote: &TcpStream, data: Vec<u8>, profile: &Profile) ->
     if !wanted {
         return write_all(remote, &data).await;
     }
+    let mut decoy = s.fake_ttl.map(|ttl| (ttl.get().into(), decoy_for(&data)));
     let plan = plan(s, data);
     let mut from = 0;
     for (i, &to) in plan.cuts.iter().chain([&plan.data.len()]).enumerate() {
         let part = &plan.data[from..to];
+        from = to;
+        if let Some((ttl, mut decoy)) = decoy.take() {
+            decoy.resize(part.len(), 0);
+            send_decoy(remote, &decoy, part, ttl).await?;
+            continue;
+        }
         let last = to == plan.data.len();
         // Every other part expires at the first router. The kernel resends it with the normal TTL,
         // so the network sees it after its successor.
         let low_ttl = s.disorder && !last && i % 2 == 0;
         let sent = send_part(remote, part, low_ttl, s.oob && !last && i == 0).await?;
         write_all(remote, &part[sent..]).await?;
-        from = to;
     }
     Ok(())
+}
+
+/// The same message for another host.
+fn decoy_for(data: &[u8]) -> Vec<u8> {
+    let at = |marker| proto::resolve(&Pos { marker, offset: 0 }, data, proto::detect(data));
+    let mut decoy = data.to_vec();
+    if let (Some(start), Some(end)) = (at(Marker::Host), at(Marker::EndHost)) {
+        decoy[start..end].copy_from_slice(random_host(end - start).as_bytes());
+    }
+    decoy
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use crate::decoy::send as send_decoy;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+async fn send_decoy(_: &TcpStream, _: &[u8], _: &[u8], _: u32) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub(crate) fn ttl(s: &TcpStream) -> io::Result<u32> {
+    if s.peer_addr()?.is_ipv6() { SockRef::from(s).unicast_hops_v6() } else { s.ttl() }
+}
+
+pub(crate) fn set_ttl(s: &TcpStream, ttl: u32) -> io::Result<()> {
+    if s.peer_addr()?.is_ipv6() { SockRef::from(s).set_unicast_hops_v6(ttl) } else { s.set_ttl(ttl) }
 }
 
 async fn write_all(s: &TcpStream, mut data: &[u8]) -> io::Result<()> {
@@ -67,22 +100,19 @@ async fn write_all(s: &TcpStream, mut data: &[u8]) -> io::Result<()> {
 
 /// One send call, so one TCP segment. Returns how much of `data` was sent.
 async fn send_part(s: &TcpStream, data: &[u8], low_ttl: bool, oob: bool) -> io::Result<usize> {
-    let sock = SockRef::from(s);
-    let v6 = s.peer_addr()?.is_ipv6();
-    let set_ttl = |ttl| if v6 { sock.set_unicast_hops_v6(ttl) } else { s.set_ttl(ttl) };
-    let normal = if v6 { sock.unicast_hops_v6()? } else { s.ttl()? };
+    let normal = ttl(s)?;
     s.async_io(Interest::WRITABLE, || {
         if low_ttl {
-            set_ttl(1)?;
+            set_ttl(s, 1)?;
         }
         let sent = if oob {
             // the receiver drops the urgent byte, a DPI may keep it in the stream
-            sock.send_out_of_band(&[data, &[0]].concat()).map(|n| n.min(data.len()))
+            SockRef::from(s).send_out_of_band(&[data, &[0]].concat()).map(|n| n.min(data.len()))
         } else {
             s.try_write(data)
         };
         if low_ttl {
-            set_ttl(normal)?;
+            set_ttl(s, normal)?;
         }
         sent
     })

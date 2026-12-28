@@ -1,6 +1,7 @@
 //! Strategies are stored as text using zapret's option names, so known-good lines can be pasted.
 use crate::{packet::Fooling, proto::{Marker, Pos}, tls_mod::TlsMods};
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU8;
 
 const MAX_CUTS: usize = 64;
 
@@ -79,6 +80,8 @@ pub struct StreamStrategy {
     pub tlsrec: Option<Pos>,
     pub disorder: bool,
     pub oob: bool,
+    /// send the first part as a decoy with this TTL before the real one
+    pub fake_ttl: Option<NonZeroU8>,
 }
 
 impl std::fmt::Display for Strategy {
@@ -135,11 +138,17 @@ fn parse_stream(args: &[(&str, &str)]) -> Result<StreamStrategy, String> {
             ("--tlsrec", _) => s.tlsrec = Some(v.parse()?),
             ("--disorder", "") => s.disorder = true,
             ("--oob", "") => s.oob = true,
+            // relies on how these kernels resend
+            ("--fake-ttl", _) if cfg!(any(target_os = "linux", target_os = "android")) => s.fake_ttl = Some(number(k, v)?),
             _ => return Err(format!("unsupported option '{k}'")),
         }
     }
-    if s.cuts.is_empty() && s.tlsrec.is_none() {
+    if s.cuts.is_empty() && s.tlsrec.is_none() && s.fake_ttl.is_none() {
         return Err("needs --split-pos or --tlsrec".into());
+    }
+    // all of them change how the first part is sent
+    if s.fake_ttl.is_some() && (s.oob || s.disorder) {
+        return Err("--fake-ttl does not work with --oob or --disorder".into());
     }
     Ok(s)
 }
@@ -314,6 +323,8 @@ mod tests {
         for t in [
             "",
             "--disorder",
+            "--fake-ttl=0",
+            "--fake-ttl=5 --oob",
             "--dpi-desync=fake", // would reach the server
             "--dpi-desync=syndata",
             "--dpi-desync=multisplit,fakedsplit --dpi-desync-ttl=3",
