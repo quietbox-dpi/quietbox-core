@@ -1,7 +1,7 @@
 //! Local SOCKS5/HTTP proxy that desyncs the first client message of every connection.
 //! Needs no privileges.
 use crate::{config::Profile, net, proto, stream};
-use std::{collections::VecDeque, future::Future, io, net::{IpAddr, SocketAddr}, pin::Pin, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{collections::{HashMap, VecDeque}, future::Future, io, net::{IpAddr, SocketAddr}, pin::Pin, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
@@ -13,6 +13,8 @@ pub type Resolve = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = io::Result<
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Answers come without their TTL, so this is as short as the TTLs CDNs use.
+const DNS_CACHE: Duration = Duration::from_secs(60);
 const MAX_HEAD: usize = 16 * 1024;
 
 const MAX_LOG: usize = 12;
@@ -33,8 +35,28 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
+/// Remembers answers, so that not every connection of a page waits for its own lookup.
+fn cached(resolve: Resolve) -> Resolve {
+    let cache = Arc::new(Mutex::new(HashMap::<String, (Instant, Vec<IpAddr>)>::new()));
+    Arc::new(move |host| {
+        let (resolve, cache) = (resolve.clone(), cache.clone());
+        Box::pin(async move {
+            let known = cache.lock().unwrap().get(&host).filter(|(t, _)| t.elapsed() < DNS_CACHE).map(|(_, ips)| ips.clone());
+            if let Some(ips) = known {
+                return Ok(ips);
+            }
+            let ips = resolve(host.clone()).await?;
+            let mut cache = cache.lock().unwrap();
+            cache.retain(|_, (t, _)| t.elapsed() < DNS_CACHE);
+            cache.insert(host, (Instant::now(), ips.clone()));
+            Ok(ips)
+        })
+    })
+}
+
 /// Serves until the returned future is dropped, which also closes open connections.
 pub async fn serve(listener: TcpListener, profile: Arc<Profile>, resolve: Resolve) -> io::Result<()> {
+    let resolve = cached(resolve);
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -275,6 +297,22 @@ mod tests {
         }
         let (_, got) = through("--tlsrec=midsld", socks, 12, &hello).await;
         assert_eq!(got.len(), hello.len() + 5);
+    }
+
+    #[tokio::test]
+    async fn only_answers_are_cached() {
+        let asked = Arc::new(Mutex::new(0));
+        let count = asked.clone();
+        let resolve = cached(Arc::new(move |_| {
+            *count.lock().unwrap() += 1;
+            let fail = *count.lock().unwrap() == 1;
+            Box::pin(async move { if fail { Err(bad("unknown")) } else { Ok(vec!["127.0.0.1".parse().unwrap()]) } })
+        }));
+        assert!(resolve("a".into()).await.is_err());
+        assert_eq!(resolve("a".into()).await.unwrap(), resolve("a".into()).await.unwrap());
+        assert_eq!(*asked.lock().unwrap(), 2);
+        resolve("b".into()).await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), 3);
     }
 
     #[tokio::test]
