@@ -1,7 +1,8 @@
 //! What to try, cheapest and least intrusive first.
 use core_engine::strategy::Strategy;
 
-const CUTS: [&str; 7] = ["2", "1", "sniext+1", "host+1", "midsld", "1,midsld", "1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"];
+// Turkcell misses a hello whose first segment has 3-8 bytes, but reassembles it after any other cut.
+const CUTS: [&str; 8] = ["5", "2", "1", "sniext+1", "host+1", "midsld", "1,midsld", "1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"];
 
 fn parse(list: Vec<String>) -> Vec<Strategy> {
     list.iter().map(|s| s.parse().expect("built-in strategies are valid")).collect()
