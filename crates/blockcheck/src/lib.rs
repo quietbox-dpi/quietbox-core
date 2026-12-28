@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 mod candidates;
+mod udp;
 pub use candidates::{packet_candidates, stream_candidates};
+pub use udp::find_udp_ttl;
 
 use core_engine::{config::Profile, proxy::{self, Resolve}, strategy::Strategy};
 use dns_resolver::{Server, TLS};

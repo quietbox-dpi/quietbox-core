@@ -5,6 +5,7 @@
 //! fake), and a single emitter builds the packets.
 use crate::{
     config::Profile,
+    net,
     packet::{self, Segment, TcpPacket, UdpPacket},
     proto::{self, L7, Marker, Pos},
     strategy::{IpIdMode, Kind, PacketStrategy, Split, UdpMode},
@@ -50,6 +51,9 @@ pub struct Engine {
     flows: HashMap<FlowKey, Flow>,
     /// UDP flows that carried a QUIC Initial, and when they were last used.
     quic: HashMap<FlowKey, Instant>,
+    /// See `with_udp_ttl`.
+    udp_ttl: Option<u8>,
+    decoyed: HashMap<FlowKey, Instant>,
     purged: Option<Instant>,
 }
 
@@ -69,18 +73,28 @@ impl Engine {
     pub fn new(profile: Profile) -> Option<Self> {
         let Kind::Packet(strategy) = profile.strategy.kind.clone() else { return None };
         let fake_tls = FakeTls::new(strategy.tls_mods.clone());
-        Some(Engine { profile, strategy, fake_tls, flows: HashMap::new(), quic: HashMap::new(), purged: None })
+        Some(Engine { profile, strategy, fake_tls, flows: HashMap::new(), quic: HashMap::new(), udp_ttl: None, decoyed: HashMap::new(), purged: None })
+    }
+
+    /// Sends decoys with this TTL before every UDP flow it is fed, whatever the profile's domains: games and calls
+    /// have no hostname. QUIC on port 443 and strategies made for all UDP are left to the strategy.
+    pub fn with_udp_ttl(mut self, ttl: u8) -> Self {
+        self.udp_ttl = Some(ttl.max(1));
+        self
     }
 
     pub fn process(&mut self, raw: &[u8], now: Instant, out: &mut Vec<OutPacket>) -> Verdict {
         if self.purged.is_none_or(|t| now - t > FLOW_IDLE) {
             self.flows.retain(|_, f| now - f.seen < FLOW_IDLE);
             self.quic.retain(|_, seen| now - *seen < FLOW_IDLE);
+            self.decoyed.retain(|_, seen| now - *seen < FLOW_IDLE);
             self.purged = Some(now);
         }
         let Some(p) = TcpPacket::parse(raw) else {
-            let handled = UdpPacket::parse(raw)
-                .is_some_and(|p| !self.is_established_quic(&p, now) && self.desync_udp(&p, out).is_some());
+            let handled = UdpPacket::parse(raw).is_some_and(|p| match self.udp_ttl {
+                Some(ttl) if self.wants_decoys(&p) => self.decoy_udp(&p, ttl, now, out).is_some(),
+                _ => !self.is_established_quic(&p, now) && self.desync_udp(&p, out).is_some(),
+            });
             return if handled { Verdict::Drop } else { Verdict::Pass };
         };
         let ((src, dst), (sport, dport)) = (p.addrs(), p.ports());
@@ -124,6 +138,24 @@ impl Engine {
         if self.wants(data, l7) && self.desync(&p, data, 0, l7, &mut None, out) { Verdict::Drop } else { Verdict::Pass }
     }
 
+    fn wants_decoys(&self, p: &UdpPacket) -> bool {
+        let s = &self.strategy;
+        p.ports().1 != 443 && !s.any_protocol && s.udp.is_none() && !p.payload().is_empty() && net::is_remote(p.addrs().1)
+    }
+
+    /// `None` leaves the packet alone: only the first one of a flow gets decoys.
+    fn decoy_udp(&mut self, p: &UdpPacket, ttl: u8, now: Instant, out: &mut Vec<OutPacket>) -> Option<()> {
+        let ((src, dst), (sport, dport)) = (p.addrs(), p.ports());
+        if self.decoyed.insert((src, dst, sport, dport), now).is_some() {
+            return None;
+        }
+        let base = first_id(p.ip_id());
+        let decoy = p.build(ttl, self.ip_id(base, 0), false, &net::decoy(p.payload()))?;
+        let real = p.build(p.ttl(), self.ip_id(base, 1), false, p.payload())?;
+        out.extend(std::iter::repeat_n(decoy, net::DECOYS).chain([real]).map(|data| OutPacket { data, fallback: None }));
+        Some(())
+    }
+
     /// A QUIC packet after the Initials, which `any_protocol` would take for an unknown protocol.
     /// Those are encrypted, so there is nothing to hide, and fragmenting them defeats path MTU
     /// discovery: a probe that is too large arrives in pieces, and later packets of its size get lost.
@@ -163,10 +195,7 @@ impl Engine {
         let base = first_id(p.ip_id());
         let mut packets = Vec::new();
         if s.fake {
-            // zapret's defaults: a short header packet for QUIC, zeros for the rest
-            let mut fake = vec![0; if quic { 620 } else { 64 }];
-            fake[0] = if quic { 0x40 } else { 0 };
-            let fake = p.build(s.ttl.unwrap_or(p.ttl()), self.ip_id(base, 0), s.fooling.badsum, &fake)?;
+            let fake = p.build(s.ttl.unwrap_or(p.ttl()), self.ip_id(base, 0), s.fooling.badsum, &net::decoy(payload))?;
             packets.resize(s.repeats, fake);
         }
         // a new first key, "00" with the value "x", keeps the message valid but hides the "d1:" start
@@ -583,6 +612,35 @@ mod tests {
         }
         let any = "--dpi-desync=fake --dpi-desync-ttl=3 --dpi-desync-any-protocol";
         assert_eq!(UdpPacket::parse(&run_udp(any, false, b"game")[0]).unwrap().payload(), [0; 64]);
+    }
+
+    #[test]
+    fn decoys_before_each_udp_flow() {
+        // to an address on the internet; the profile's domains do not matter
+        let packet = |data: &[u8]| {
+            let mut raw = sample_udp(false, data);
+            raw[16..20].copy_from_slice(&[128, 116, 1, 1]);
+            raw[22..24].copy_from_slice(&50000u16.to_be_bytes()); // not 443
+            UdpPacket::parse(&raw).unwrap().build(64, 7, false, data).unwrap()
+        };
+        let mut e = engine("--dpi-desync=fake --dpi-desync-fooling=badseq").with_udp_ttl(4);
+        let (now, mut out) = (Instant::now(), vec![]);
+        assert_eq!(e.process(&packet(b"game"), now, &mut out), Verdict::Drop);
+        assert!(out.len() == net::DECOYS + 1 && out.iter().all(|p| checksums_ok(&p.data)));
+        let ttls: Vec<u8> = out.iter().map(|p| UdpPacket::parse(&p.data).unwrap().ttl()).collect();
+        assert_eq!((&ttls[..net::DECOYS], ttls[net::DECOYS]), (&[4; net::DECOYS][..], 64));
+        assert_eq!(UdpPacket::parse(&out[net::DECOYS].data).unwrap().payload(), b"game");
+        out.clear();
+        assert_eq!(e.process(&packet(b"more"), now, &mut out), Verdict::Pass);
+        assert_eq!(e.process(&packet(b"later"), now + FLOW_IDLE * 2, &mut out), Verdict::Drop);
+        // not to this network, and not where the strategy covers all UDP
+        out.clear();
+        let mut near = packet(b"game");
+        near[16..20].copy_from_slice(&[192, 168, 1, 1]);
+        assert_eq!(e.process(&near, now, &mut out), Verdict::Pass);
+        let mut any = engine("--dpi-desync=ipfrag2 --dpi-desync-any-protocol").with_udp_ttl(4);
+        assert_eq!(any.process(&packet(b"game"), now, &mut out), Verdict::Pass);
+        assert!(out.is_empty());
     }
 
     #[test]
