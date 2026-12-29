@@ -1,12 +1,28 @@
 //! Desync for ordinary sockets: how to cut and send the first message of a connection.
 use crate::{
     config::Profile,
+    net,
     proto::{self, L7},
-    strategy::{Kind, StreamStrategy},
+    strategy::{Kind, Strategy, StreamStrategy},
 };
 use socket2::SockRef;
-use std::io;
-use tokio::{io::Interest, net::TcpStream};
+use std::{collections::HashMap, io, sync::{LazyLock, Mutex}, time::Duration};
+use tokio::{io::Interest, net::TcpStream, time::timeout};
+
+/// How long a server gets to answer a ClientHello before the next strategy is tried.
+const ANSWER: Duration = Duration::from_secs(4);
+/// Tried in this order when the user's strategy fails. The first one changes nothing: many banks refuse split records.
+static FALLBACKS: LazyLock<Vec<Option<StreamStrategy>>> = LazyLock::new(|| {
+    let parse = |s: &str| match s.parse::<Strategy>().expect("valid").kind {
+        Kind::Stream(s) => Some(s),
+        _ => None,
+    };
+    [None].into_iter().chain(["--split-pos=host+1", "--split-pos=1,midsld --disorder", "--tlsrec=midsld"].map(parse)).collect()
+});
+/// Which fallback opened a host. Kept in memory only.
+static LEARNED: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+const MAX_LEARNED: usize = 4096;
+const TLS_ALERT: u8 = 0x15;
 
 pub struct Plan {
     pub data: Vec<u8>,
@@ -34,6 +50,45 @@ pub fn plan(s: &StreamStrategy, mut data: Vec<u8>) -> Plan {
     Plan { data, cuts }
 }
 
+/// Like `send_first`, but when a server or DPI refuses the ClientHello, sends it again on a new connection with another
+/// strategy. The client notices nothing, as it got no answer yet. Returns the connection that was answered.
+pub async fn send_until_answered(mut remote: TcpStream, data: Vec<u8>, profile: &Profile) -> io::Result<TcpStream> {
+    let host = proto::hostname(&data, proto::detect(&data)).filter(|h| proto::is_client_hello(&data) && profile.matches(h));
+    let (Some(host), Kind::Stream(own)) = (host, &profile.strategy.kind) else {
+        return send_first(&remote, data, profile).await.map(|_| remote);
+    };
+    let to = remote.peer_addr()?;
+    let learned = LEARNED.lock().unwrap().as_ref().and_then(|l| l.get(&host).copied());
+    let others = (0..FALLBACKS.len()).filter(|i| Some(*i) != learned).map(Some);
+    let order: Vec<Option<usize>> = learned.map(Some).into_iter().chain([None]).chain(others).collect();
+    for (n, choice) in order.iter().enumerate() {
+        if n > 0 {
+            remote = net::connect(to).await?;
+            remote.set_nodelay(true)?;
+        }
+        let strategy = choice.map_or(Some(own), |i| FALLBACKS[i].as_ref());
+        let sent = match strategy {
+            Some(s) => send_desynced(&remote, data.clone(), s).await,
+            None => write_all(&remote, &data).await,
+        };
+        let mut byte = [0];
+        let answered = sent.is_ok() && matches!(timeout(ANSWER, remote.peek(&mut byte)).await, Ok(Ok(1..))) && byte[0] != TLS_ALERT;
+        if answered {
+            let mut l = LEARNED.lock().unwrap();
+            let l = l.get_or_insert_default();
+            if l.len() >= MAX_LEARNED {
+                l.clear();
+            }
+            match choice {
+                Some(i) => l.insert(host, *i),
+                None => l.remove(&host),
+            };
+            break;
+        }
+    }
+    Ok(remote)
+}
+
 /// Sends the first client message on `remote`, applying `profile`'s stream desync if it matches.
 pub async fn send_first(remote: &TcpStream, data: Vec<u8>, profile: &Profile) -> io::Result<()> {
     let wanted = proto::hostname(&data, proto::detect(&data)).is_some_and(|h| profile.matches(&h));
@@ -41,6 +96,10 @@ pub async fn send_first(remote: &TcpStream, data: Vec<u8>, profile: &Profile) ->
     if !wanted {
         return write_all(remote, &data).await;
     }
+    send_desynced(remote, data, s).await
+}
+
+async fn send_desynced(remote: &TcpStream, data: Vec<u8>, s: &StreamStrategy) -> io::Result<()> {
     let plan = plan(s, data);
     let mut from = 0;
     for (i, &to) in plan.cuts.iter().chain([&plan.data.len()]).enumerate() {
@@ -100,6 +159,37 @@ mod tests {
     fn go(s: &str, d: &[u8]) -> Plan {
         let Kind::Stream(s) = s.parse::<crate::strategy::Strategy>().unwrap().kind else { panic!() };
         plan(&s, d.to_vec())
+    }
+
+    /// A server that refuses split records, like those of many banks.
+    #[tokio::test]
+    async fn retries_what_the_server_refuses_and_remembers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hello = sample_hello("bank.example", 0);
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (to, whole) = (server.local_addr().unwrap(), hello.clone());
+        let connections = tokio::spawn(async move {
+            let mut kept = vec![];
+            for n in 1.. {
+                let (mut c, _) = server.accept().await.unwrap();
+                let mut got = vec![0; whole.len()];
+                c.read_exact(&mut got).await.unwrap();
+                if got == whole {
+                    c.write_all(&[0x16]).await.unwrap();
+                    kept.push(c);
+                }
+                if kept.len() == 2 {
+                    return n;
+                }
+            }
+            0
+        });
+        let profile = Profile { name: String::new(), strategy: "--tlsrec=midsld".parse().unwrap(), domains: vec![] };
+        for _ in 0..2 {
+            let s = send_until_answered(TcpStream::connect(to).await.unwrap(), hello.clone(), &profile).await.unwrap();
+            assert_eq!(s.peek(&mut [0]).await.unwrap(), 1);
+        }
+        assert_eq!(connections.await.unwrap(), 3); // refused, answered, answered at once
     }
 
     #[test]

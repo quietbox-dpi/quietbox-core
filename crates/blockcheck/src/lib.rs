@@ -103,7 +103,7 @@ impl Runner for ProxyRunner {
         let profile = Profile { name: String::new(), strategy: s.clone(), domains: vec![] };
         // probes connect by address
         let resolve: Resolve = Arc::new(|_| Box::pin(async { Err(io::ErrorKind::Unsupported.into()) }));
-        let task = tokio::spawn(proxy::serve(listener, Arc::new(profile), resolve));
+        let task = tokio::spawn(proxy::serve(listener, Arc::new(profile), resolve, false));
         self.0.push_back(task.abort_handle());
         if self.0.len() > Self::LANES {
             self.0.pop_front().inspect(AbortHandle::abort);

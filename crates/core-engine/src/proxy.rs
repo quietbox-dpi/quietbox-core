@@ -4,7 +4,7 @@ use crate::{config::Profile, net, proto, stream};
 use std::{collections::{HashMap, VecDeque}, future::Future, io, net::{IpAddr, SocketAddr}, pin::Pin, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
+    net::{TcpListener, TcpStream},
     task::JoinSet,
     time::timeout,
 };
@@ -55,8 +55,9 @@ fn cached(resolve: Resolve) -> Resolve {
     })
 }
 
-/// Serves until the returned future is dropped, which also closes open connections.
-pub async fn serve(listener: TcpListener, profile: Arc<Profile>, resolve: Resolve) -> io::Result<()> {
+/// Serves until the returned future is dropped, which also closes open connections. With `heal`, connections that fail
+/// with the profile's strategy try others; without, they show whether it works.
+pub async fn serve(listener: TcpListener, profile: Arc<Profile>, resolve: Resolve, heal: bool) -> io::Result<()> {
     let resolve = cached(resolve);
     let mut tasks = JoinSet::new();
     loop {
@@ -64,7 +65,7 @@ pub async fn serve(listener: TcpListener, profile: Arc<Profile>, resolve: Resolv
             conn = listener.accept() => match conn {
                 Ok((c, _)) => {
                     let (profile, resolve) = (profile.clone(), resolve.clone());
-                    tasks.spawn(async move { let _ = handle(c, &profile, &resolve).await; });
+                    tasks.spawn(async move { let _ = handle(c, &profile, &resolve, heal).await; });
                 }
                 // e.g. out of file descriptors: wait for connections to finish
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -74,11 +75,11 @@ pub async fn serve(listener: TcpListener, profile: Arc<Profile>, resolve: Resolv
     }
 }
 
-async fn handle(mut client: TcpStream, profile: &Profile, resolve: &Resolve) -> io::Result<()> {
+async fn handle(mut client: TcpStream, profile: &Profile, resolve: &Resolve, heal: bool) -> io::Result<()> {
     client.set_nodelay(true)?;
     let mut first = [0];
     timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut first)).await??;
-    let (target, remote, early) = if first[0] == 5 {
+    let (target, mut remote, early) = if first[0] == 5 {
         let (host, port) = timeout(HANDSHAKE_TIMEOUT, socks_request(&mut client)).await??;
         let remote = dial(&host, port, resolve).await;
         let code = match &remote {
@@ -103,11 +104,23 @@ async fn handle(mut client: TcpStream, profile: &Profile, resolve: &Resolve) -> 
             }
         }
     };
+    // some servers, e.g. for mail, speak first
+    let client_first = !early.is_empty() || tokio::select! {
+        biased;
+        r = client.readable() => r.is_ok(),
+        _ = remote.readable() => false,
+    };
+    if client_first {
+        let data = first_message(&mut client, early).await?;
+        if heal {
+            remote = stream::send_until_answered(remote, data, profile).await?;
+        } else {
+            stream::send_first(&remote, data, profile).await?;
+        }
+    }
     let (mut cr, mut cw) = client.into_split();
     let (mut rr, mut rw) = remote.into_split();
     let up = async {
-        let data = first_message(&mut cr, early).await?;
-        stream::send_first(rw.as_ref(), data, profile).await?;
         tokio::io::copy(&mut cr, &mut rw).await?;
         rw.shutdown().await
     };
@@ -248,7 +261,7 @@ async fn http_request(c: &mut TcpStream, first: u8) -> io::Result<HttpRequest> {
 }
 
 /// The first client message, complete if it is a ClientHello.
-async fn first_message(c: &mut OwnedReadHalf, mut buf: Vec<u8>) -> io::Result<Vec<u8>> {
+async fn first_message(c: &mut TcpStream, mut buf: Vec<u8>) -> io::Result<Vec<u8>> {
     if buf.is_empty() {
         c.read_buf(&mut buf).await?;
     }
@@ -277,7 +290,7 @@ mod tests {
         let resolve: Resolve = Arc::new(|h| {
             Box::pin(async move { if h == "discord.com" { Ok(vec!["127.0.0.1".parse().unwrap()]) } else { Err(bad("unknown")) } })
         });
-        let proxy = tokio::spawn(serve(listener, Arc::new(profile), resolve));
+        let proxy = tokio::spawn(serve(listener, Arc::new(profile), resolve, false));
         let mut c = TcpStream::connect(addr).await.unwrap();
         c.write_all(&greeting(port)).await.unwrap();
         let mut reply = vec![0; reply_len];
