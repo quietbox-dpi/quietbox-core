@@ -1,7 +1,18 @@
 //! What to try, cheapest and least intrusive first.
-use core_engine::strategy::Strategy;
+use core_engine::strategy::{Kind, Split, Strategy};
 
-const CUTS: [&str; 7] = ["2", "1", "sniext+1", "host+1", "midsld", "1,midsld", "1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"];
+const CUTS: [&str; 15] = [
+    "2", "1", "sniext+1", "host+1", "midsld", "1,midsld", "1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1",
+    "5", // right behind the TLS record header
+    "sniext+4", "sld+1", "endhost-1", "1,sniext+1", "2,host+1", "sniext+1,midsld", "host+1,midsld,endhost-1",
+];
+
+/// Untested servers may reset connections because of these, so they are only worth it if nothing else works.
+pub(crate) fn is_risky(s: &Strategy) -> bool {
+    let Kind::Packet(p) = &s.kind else { return false };
+    // Azure resets on md5sig and ts fakes; Windows servers keep the junk of a disorder overlap.
+    p.fooling.md5sig || p.fooling.ts || (p.split == Some(Split::MultiDisorder) && p.overlap.is_some())
+}
 
 fn parse(list: Vec<String>) -> Vec<Strategy> {
     list.iter().map(|s| s.parse().expect("built-in strategies are valid")).collect()
@@ -18,9 +29,11 @@ pub fn stream_candidates() -> Vec<Strategy> {
             v.extend(CUTS.iter().map(|c| format!("--split-pos={c}{mode}")));
         }
         for mode in modes {
-            v.push(format!("--tlsrec=midsld{mode}"));
-            for rec in ["sniext+1", "sniext+4"] {
-                v.extend(["midsld", "1,midsld"].iter().map(|c| format!("--tlsrec={rec} --split-pos={c}{mode}")));
+            for rec in ["midsld", "sniext+1", "sniext+4", "host+1", "sld+1"] {
+                if mode.is_empty() {
+                    v.push(format!("--tlsrec={rec}")); // the modes only act on cuts
+                }
+                v.extend(["midsld", "1,midsld", "1"].iter().map(|c| format!("--tlsrec={rec} --split-pos={c}{mode}")));
             }
         }
     }
@@ -33,8 +46,16 @@ pub fn packet_candidates() -> Vec<Strategy> {
     for mode in ["multisplit", "multidisorder"] {
         v.extend(CUTS.iter().map(|c| format!("--dpi-desync={mode} --dpi-desync-split-pos={c}")));
     }
-    v.push("--dpi-desync=multisplit --dpi-desync-split-pos=10,midsld --dpi-desync-split-seqovl=1".into());
-    v.push("--dpi-desync=multisplit --dpi-desync-split-pos=2 --dpi-desync-split-seqovl=336".into());
+    // 10 leaves room for the overlap even if the first packet is full
+    for cuts in ["10", "10,sniext+1", "10,sniext+4", "10,midsld"] {
+        v.push(format!("--dpi-desync=multisplit --dpi-desync-split-pos={cuts} --dpi-desync-split-seqovl=1"));
+    }
+    for (cut, overlap) in [("2", 336), ("1", 336), ("1", 681), ("2", 652), ("sniext+1", 336)] {
+        // as zeros, then as the start of a ClientHello
+        for pattern in ["", " --dpi-desync-split-seqovl-pattern=0x1603010200010001fc0303"] {
+            v.push(format!("--dpi-desync=multisplit --dpi-desync-split-pos={cut} --dpi-desync-split-seqovl={overlap}{pattern}"));
+        }
+    }
 
     let modes = [
         "fake",
@@ -46,17 +67,32 @@ pub fn packet_candidates() -> Vec<Strategy> {
         "hostfakesplit --dpi-desync-hostfakesplit-midhost=midsld",
         "fake,fakedsplit --dpi-desync-split-pos=1",
     ];
-    // Low TTLs die before the server and never confuse it. Azure resets connections with md5sig or ts fakes.
-    let limits = (2..=10)
-        .map(|t| format!("ttl={t}"))
-        .chain(["fooling=badseq", "fooling=badsum", "fooling=md5sig", "fooling=ts", "fooling=datanoack"].map(String::from));
-    for limit in limits {
-        v.extend(modes.iter().map(|m| format!("--dpi-desync={m} --dpi-desync-{limit}")));
+    let more_modes = [
+        "fake --dpi-desync-repeats=6",
+        "fake --dpi-desync-fake-tls-mod=rnd,rndsni,dupsid,padencap",
+        "fake --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
+        "fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6",
+        "fake,fakeddisorder --dpi-desync-split-pos=midsld",
+        "fake,hostfakesplit",
+        "fakedsplit --dpi-desync-split-pos=1 --dpi-desync-fakedsplit-mod=altorder=1",
+        "hostfakesplit --dpi-desync-hostfakesplit-mod=altorder=1",
+    ];
+    let mut add = |modes: &[&str], limit: &str| v.extend(modes.iter().map(|m| format!("--dpi-desync={m} --dpi-desync-{limit}")));
+    // Low TTLs die before the server and never confuse it.
+    for ttl in 2..=12 {
+        add(&modes, &format!("ttl={ttl}"));
     }
-    v.push("--dpi-desync=fake --dpi-desync-fake-tls-mod=rnd,rndsni,dupsid,padencap --dpi-desync-fooling=badseq".into());
-    v.push("--dpi-desync=fake --dpi-desync-repeats=6 --dpi-desync-ttl=5".into());
-    // Last, because Windows servers keep the junk and reset the connection.
-    for (cut, overlap) in [("2", "1"), ("sniext+1", "sniext"), ("midsld", "midsld-1")] {
+    for fooling in ["badseq", "badsum", "datanoack"] {
+        add(&modes, &format!("fooling={fooling}"));
+    }
+    for limit in ["ttl=3", "ttl=4", "ttl=5", "ttl=6", "ttl=8", "fooling=badseq", "fooling=badsum"] {
+        add(&more_modes, limit);
+    }
+    // from here on `is_risky`
+    for fooling in ["md5sig", "ts"] {
+        add(&modes, &format!("fooling={fooling}"));
+    }
+    for (cut, overlap) in [("2", "1"), ("sniext+1", "sniext"), ("sniext+4", "sniext+3"), ("midsld", "midsld-1"), ("2,midsld", "1")] {
         v.push(format!("--dpi-desync=multidisorder --dpi-desync-split-pos={cut} --dpi-desync-split-seqovl={overlap}"));
     }
     parse(v)
@@ -78,10 +114,18 @@ mod tests {
     }
 
     #[test]
-    fn what_breaks_servers_comes_after_low_ttls() {
-        let v: Vec<String> = super::packet_candidates().iter().map(|s| s.to_string()).collect();
-        let ttl = v.iter().position(|s| s.contains("-ttl=10")).unwrap();
-        let risky = |s: &String| s.contains("md5sig") || s.contains("fooling=ts") || (s.contains("multidisorder") && s.contains("seqovl"));
-        assert!(v.iter().position(risky).unwrap() > ttl);
+    fn what_breaks_servers_comes_last() {
+        let v = super::packet_candidates();
+        assert!(v.iter().map(super::is_risky).is_sorted());
+        assert_eq!(v.iter().filter(|s| super::is_risky(s)).count(), 21);
+    }
+
+    #[test]
+    fn no_duplicates() {
+        for v in [super::stream_candidates(), super::packet_candidates()] {
+            let texts: std::collections::HashSet<_> = v.iter().map(|s| s.to_string()).collect();
+            assert_eq!(texts.len(), v.len());
+        }
+        assert!(super::stream_candidates().iter().all(|s| matches!(&s.kind, Kind::Stream(s) if !s.cuts.is_empty() || !(s.oob || s.disorder))));
     }
 }

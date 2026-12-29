@@ -10,7 +10,8 @@ platform-specific.
   instead of packets.
 - `dns-resolver`: DNS over HTTPS, TLS and plain UDP/TCP, a local stub, and a
   benchmark that spots poisoned answers.
-- `blockcheck`: finds out which sites are blocked and which strategy opens them.
+- `blockcheck`: finds out which sites are blocked and which strategy opens them
+  fastest.
 
 ## What goes where
 

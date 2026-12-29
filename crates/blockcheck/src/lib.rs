@@ -1,4 +1,4 @@
-//! First-time setup: find out which sites are blocked and which strategy opens them.
+//! First-time setup: find out which sites are blocked and which strategy opens them fastest.
 #![forbid(unsafe_code)]
 
 mod candidates;
@@ -13,13 +13,15 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::{AbortHandle, JoinSet},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 
 const TIMEOUT: Duration = Duration::from_secs(4);
 /// A strategy has to work this many times in a row; DPI boxes miss a connection now and then.
 const ATTEMPTS: usize = 2;
+/// How long to look for a faster strategy after the first one that opens everything.
+const COMPARE: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -106,7 +108,7 @@ pub enum Event {
 #[derive(Debug)]
 pub struct Report {
     pub baseline: Vec<(String, Status)>,
-    /// Best strategy and the blocked domains it opens.
+    /// The strategy that opens the most blocked domains, the fastest one of those, and the domains it opens.
     pub winner: Option<(Strategy, Vec<String>)>,
 }
 
@@ -116,7 +118,13 @@ impl Report {
     }
 }
 
-/// Probes every domain, then tries `candidates` on the blocked ones until one opens all of them.
+/// Whether a strategy that opens `new.0` domains in `new.1` beats `best`. Smaller differences than a tenth are noise,
+/// and earlier candidates are less intrusive.
+fn beats(new: (usize, Duration), best: (usize, Duration)) -> bool {
+    new.0 > best.0 || (new.0 == best.0 && new.1 * 10 < best.1 * 9)
+}
+
+/// Probes every domain, then tries `candidates` on the blocked ones and picks the fastest of those that open the most.
 /// `resolver` should be an encrypted server that passed the DNS benchmark.
 pub async fn scan(
     domains: &[String],
@@ -147,39 +155,58 @@ pub async fn scan(
     let blocked: Vec<(String, Vec<IpAddr>)> = all.into_iter().filter(|r| r.3.is_dpi()).map(|r| (r.1, r.2)).collect();
 
     let mut winner: Option<(Strategy, Vec<String>)> = None;
+    let mut best = (0, Duration::ZERO);
+    // when the first strategy opened everything, and how long testing the best one took
+    let mut complete: Option<(Instant, Duration)> = None;
     for (index, s) in candidates.iter().enumerate() {
-        if blocked.is_empty() {
+        if blocked.is_empty() || complete.is_some_and(|c| c.0.elapsed() > COMPARE) {
             break;
         }
+        if complete.is_some() && candidates::is_risky(s) {
+            continue;
+        }
         on_event(Event::Trying { index, total: candidates.len(), strategy: s.to_string() });
-        let route = runner.start(s).await?;
+        let route = match runner.start(s).await {
+            Ok(r) => r,
+            Err(_) if complete.is_some() => break, // keep what was found
+            Err(e) => return Err(e),
+        };
+        let started = Instant::now();
+        // one that takes far longer than the best is not faster
+        let deadline = started + complete.map_or(Duration::from_secs(3600), |c| c.1 * 2);
         let mut tasks = JoinSet::new();
         for (d, ips) in blocked.clone() {
             tasks.spawn(async move {
-                let mut status = Status::Ok;
+                let mut fastest = Duration::MAX;
                 for _ in 0..ATTEMPTS {
-                    status = probe(&d, &ips, route).await;
+                    let start = Instant::now();
+                    let status = probe(&d, &ips, route).await;
                     if status != Status::Ok {
-                        break;
+                        return (d, status, fastest);
                     }
+                    fastest = fastest.min(start.elapsed());
                 }
-                (d, status)
+                (d, Status::Ok, fastest)
             });
         }
-        let mut opened = vec![];
-        while let Some(Ok((d, status))) = tasks.join_next().await {
+        let (mut opened, mut time) = (vec![], Duration::ZERO);
+        while let Ok(Some(Ok((d, status, fastest)))) = timeout_at(deadline, tasks.join_next()).await {
             on_event(Event::Probe(d.clone(), status));
             if status == Status::Ok {
                 opened.push(d);
+                time += fastest;
+            } else if complete.is_some() {
+                break; // the best one opens this too
             }
         }
-        opened.sort_by_key(|d| blocked.iter().position(|b| b.0 == *d));
-        if opened.len() > winner.as_ref().map_or(0, |w| w.1.len()) {
-            let done = opened.len() == blocked.len();
-            winner = Some((s.clone(), opened));
-            if done {
-                break;
+        let new = (opened.len(), time);
+        if beats(new, best) {
+            if new.0 == blocked.len() {
+                complete = Some((complete.map_or_else(Instant::now, |c| c.0), started.elapsed()));
             }
+            opened.sort_by_key(|d| blocked.iter().position(|b| b.0 == *d));
+            best = new;
+            winner = Some((s.clone(), opened));
         }
     }
     Ok(Report { baseline, winner })
@@ -234,6 +261,17 @@ async fn request(host: &str, tcp: TcpStream) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_more_domains_then_clearly_less_time() {
+        let ms = Duration::from_millis;
+        assert!(!beats((0, ms(0)), (0, ms(0))));
+        assert!(beats((1, ms(900)), (0, ms(0))));
+        assert!(beats((2, ms(900)), (1, ms(100))));
+        assert!(!beats((1, ms(10)), (2, ms(900))));
+        assert!(beats((2, ms(800)), (2, ms(900))));
+        assert!(!beats((2, ms(850)), (2, ms(900))));
+    }
 
     #[test]
     fn counts_only_inspection_as_blocked() {
