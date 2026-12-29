@@ -92,7 +92,7 @@ impl Config {
         match std::fs::read_to_string(path) {
             Ok(s) => {
                 let mut config: Self = toml::from_str(&s).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.message().to_string()))?;
-                config.add_new_sites();
+                config.sync_sites();
                 Ok(config)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
@@ -100,8 +100,11 @@ impl Config {
         }
     }
 
-    /// Sites that `sites.toml` gained since the file was written.
-    fn add_new_sites(&mut self) {
+    /// Follows what `sites.toml` gained and lost since the file was written. The user's own sites stay.
+    fn sync_sites(&mut self) {
+        let built_in: HashSet<&String> = sites::categories().iter().flat_map(|c| &c.sites).collect();
+        self.categories.iter_mut().filter(|c| c.name != CUSTOM).for_each(|c| c.probes.retain(|p| built_in.contains(&p.domain)));
+        self.categories.retain(|c| c.name == CUSTOM || !c.probes.is_empty());
         let known: HashSet<String> = self.categories.iter().flat_map(|c| &c.probes).map(|p| p.domain.clone()).collect();
         for mut new in default_categories() {
             new.probes.retain(|p| !known.contains(&p.domain));
@@ -209,15 +212,18 @@ mod tests {
     }
 
     #[test]
-    fn new_sites_reach_old_configurations() {
+    fn site_changes_reach_old_configurations() {
         let mut c = Config::default();
         c.disable_probes(&["roblox.com".into()]);
         c.categories[0].probes.retain(|p| p.domain != "discord.com");
         c.categories.remove(1);
         c.add_probe("pastebin.com".into());
-        c.add_new_sites();
+        c.categories[0].probes.push(Probe { domain: "retired.example".into(), enabled: true });
+        c.add_probe("mine.example".into());
+        c.sync_sites();
         let find = |d: &str| c.categories.iter().flat_map(|c| &c.probes).filter(|p| p.domain == d).map(|p| p.enabled).collect::<Vec<_>>();
         assert_eq!((find("discord.com"), find("rentry.co")), (vec![true], vec![true]));
+        assert_eq!((find("retired.example"), find("mine.example")), (vec![], vec![true]));
         // what the user chose stays
         assert_eq!((find("roblox.com"), find("pastebin.com")), (vec![false], vec![true]));
     }

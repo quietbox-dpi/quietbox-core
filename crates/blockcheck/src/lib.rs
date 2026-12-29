@@ -26,13 +26,16 @@ const TIMEOUT: Duration = Duration::from_secs(4);
 const MIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Sockets at a time; iOS allows an app 256 files.
 static SOCKETS: Semaphore = Semaphore::const_new(144);
+/// What a connection through our proxy takes of them.
+const PROXIED: u32 = 3;
 /// Blocked sites on which a strategy must open something before it is tried on all.
 // shortcut: a strategy that opens only other sites is missed; raise this if providers treat sites differently
 const SAMPLE: usize = 6;
 /// This many sites may fail once because of the network, not the strategy.
 const HICCUPS: usize = 2;
-/// How long to look for a faster strategy after the first one with which everything works.
-const COMPARE: Duration = Duration::from_secs(30);
+/// How long to look for a faster strategy once one opens everything, and for a better one once one is `good_enough`.
+const COMPARE: Duration = Duration::from_secs(10);
+const IMPROVE: Duration = Duration::from_secs(30);
 
 /// The ClientHello of browsers, with a post-quantum key that makes it span two packets, and the small one of games and
 /// older apps. A strategy may get only one of them past the DPI. Every connection is a new session, as resuming one
@@ -95,7 +98,7 @@ pub trait Runner: Send {
 pub struct ProxyRunner(VecDeque<AbortHandle>);
 
 impl Runner for ProxyRunner {
-    const LANES: usize = 4;
+    const LANES: usize = 8;
 
     async fn start(&mut self, s: &Strategy) -> io::Result<Route> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -174,6 +177,11 @@ fn beats(new: (usize, Duration), best: (usize, Duration)) -> bool {
     new.0 > best.0 || (new.0 == best.0 && new.1 * 10 < best.1 * 9)
 }
 
+/// Some sites never open, so waiting for all of them would mean trying every strategy.
+fn good_enough(failing: usize, blocked: usize) -> bool {
+    failing <= blocked / 10
+}
+
 type Target = (String, Vec<IpAddr>);
 
 /// Result for each host, and how long the connections of the working ones took in total. Ends early once `hopeless`
@@ -248,41 +256,53 @@ pub async fn scan<R: Runner>(
     let mut winner: Option<(Strategy, Vec<String>)> = None;
     // what works without a strategy
     let mut best = (tested.len() - blocked.len(), Duration::ZERO);
-    // when everything first worked
-    let mut complete: Option<Instant> = None;
-    'search: for (chunk, group) in candidates.chunks(R::LANES).enumerate() {
+    // when a strategy was first good enough
+    let mut good: Option<Instant> = None;
+    let mut tried = 0;
+    let mut trying = |s: &Strategy, on_event: &mut dyn FnMut(Event)| {
+        on_event(Event::Trying { index: tried, total: candidates.len(), strategy: s.to_string() });
+        tried += 1;
+    };
+    'search: for group in candidates.chunks(R::LANES) {
         let mut lanes = vec![];
-        for (i, s) in group.iter().enumerate() {
-            if blocked.is_empty() || complete.is_some_and(|c| c.elapsed() > COMPARE) {
+        for s in group {
+            if blocked.is_empty() || good.is_some_and(|c| c.elapsed() > if best.0 == tested.len() { COMPARE } else { IMPROVE }) {
                 break 'search;
             }
-            if complete.is_some() && candidates::is_risky(s) {
+            if good.is_some() && candidates::is_risky(s) {
                 continue;
             }
-            on_event(Event::Trying { index: chunk * R::LANES + i, total: candidates.len(), strategy: s.to_string() });
             match runner.start(s).await {
                 Ok(route) => lanes.push((s, route)),
-                Err(_) if complete.is_some() => break 'search, // keep what was found
+                Err(_) if good.is_some() => break 'search, // keep what was found
                 Err(e) => return Err(e),
             }
         }
-        if complete.is_none() {
+        let complete = best.0 == tested.len();
+        if complete {
+            lanes.iter().for_each(|(s, _)| trying(s, &mut on_event));
+        } else {
             let mut screens = JoinSet::new();
             for (lane, (_, route)) in lanes.iter().enumerate() {
                 let (sample, route) = (sample.clone(), *route);
-                screens.spawn(async move { opens_any(sample, route, limit).await.then_some(lane) });
+                screens.spawn(async move { (lane, opens_any(sample, route, limit).await) });
             }
-            let passed = screens.join_all().await;
+            let mut passed = vec![];
+            while let Some(Ok((lane, opens))) = screens.join_next().await {
+                trying(lanes[lane].0, &mut on_event);
+                passed.extend(opens.then_some(lane));
+            }
             let mut lane = 0..;
-            lanes.retain(|_| passed.contains(&lane.next()));
+            lanes.retain(|_| lane.next().is_some_and(|l| passed.contains(&l)));
         }
         for (s, route) in lanes {
             // give up once it cannot beat the best one
-            let allowed = if complete.is_some() { 0 } else { tested.len() + HICCUPS - best.0 };
+            let complete = best.0 == tested.len();
+            let allowed = if complete { 0 } else { tested.len() + HICCUPS - best.0 };
             let mut failed = 0;
             let (first, time) = test_all(&tested, route, limit, || { failed += 1; failed > allowed }).await;
             first.iter().filter(|r| blocked.contains(&r.0)).for_each(|r| on_event(Event::Probe(r.0.clone(), r.1)));
-            if failed > allowed || (complete.is_some() && !beats((tested.len(), time), best)) {
+            if failed > allowed || (complete && !beats((tested.len(), time), best)) {
                 continue;
             }
             // DPI boxes miss a connection now and then, and networks lose one: two results out of three count
@@ -292,8 +312,8 @@ pub async fn scan<R: Runner>(
             let open = |h: &str| works(&third, h) || (works(&first, h) && works(&second, h));
             let new = (tested.iter().filter(|t| open(&t.0)).count(), time);
             if beats(new, best) {
-                if new.0 == tested.len() {
-                    complete.get_or_insert_with(Instant::now);
+                if good_enough(tested.len() - new.0, blocked.len()) {
+                    good.get_or_insert_with(Instant::now);
                 }
                 best = new;
                 winner = Some((s.clone(), blocked.iter().filter(|h| open(h)).cloned().collect()));
@@ -303,10 +323,14 @@ pub async fn scan<R: Runner>(
     Ok(Report { baseline, winner })
 }
 
+/// Only with the ClientHello of browsers: this rules strategies out, and what passes is tested with both.
 async fn opens_any(sample: Vec<Target>, route: Route, limit: Duration) -> bool {
     let mut tasks = JoinSet::new();
     for (host, ips) in sample {
-        tasks.spawn(async move { check(&host, &ips, route, limit).await.is_ok() });
+        tasks.spawn(async move {
+            let _permit = SOCKETS.acquire_many(PROXIED).await;
+            probe_with(&HELLOS[0], &host, &ips, route, limit).await == Status::Ok
+        });
     }
     while let Some(r) = tasks.join_next().await {
         if r.unwrap_or(false) {
@@ -318,7 +342,7 @@ async fn opens_any(sample: Vec<Target>, route: Route, limit: Duration) -> bool {
 
 /// Tries both kinds of ClientHello at once. How long the slower one took, or what went wrong with the first to fail.
 async fn check(host: &str, ips: &[IpAddr], route: Route, limit: Duration) -> Result<Duration, Status> {
-    let sockets = if matches!(route, Route::Direct) { 1 } else { 3 };
+    let sockets = if matches!(route, Route::Direct) { 1 } else { PROXIED };
     let [large, small] = HELLOS.each_ref().map(|hello| async move {
         let _permit = SOCKETS.acquire_many(sockets).await;
         let start = Instant::now();
@@ -392,6 +416,12 @@ mod tests {
         assert!(!beats((1, ms(10)), (2, ms(900))));
         assert!(beats((2, ms(800)), (2, ms(900))));
         assert!(!beats((2, ms(850)), (2, ms(900))));
+    }
+
+    #[test]
+    fn a_dead_site_does_not_keep_the_search_going() {
+        assert!(good_enough(0, 3) && good_enough(6, 69));
+        assert!(!good_enough(1, 3) && !good_enough(7, 69));
     }
 
     #[test]
