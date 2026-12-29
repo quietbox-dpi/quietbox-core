@@ -60,8 +60,6 @@ pub struct Config {
     /// `https://host/path`, `tls://host` or a plain IP address.
     pub dns_server: String,
     pub dns_custom: Vec<String>,
-    /// A blocked site that the last setup opened, for checking whether the bypass works.
-    pub health_site: String,
     /// TTL of the decoys before UDP traffic, as found by the setup.
     pub udp_ttl: u8,
     pub accent: String,
@@ -78,7 +76,6 @@ impl Default for Config {
             enabled: false,
             dns_server: "https://1.1.1.1/dns-query".into(),
             dns_custom: vec![],
-            health_site: String::new(),
             udp_ttl: 5,
             accent: "#9BD48A".into(),
             theme: "dark".into(),
