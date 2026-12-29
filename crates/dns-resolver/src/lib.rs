@@ -26,22 +26,22 @@ const MAX_IDLE: usize = 8;
 pub const PRESETS: [(&str, &str); 4] =
     [("Cloudflare", "1.1.1.1"), ("Quad9", "9.9.9.9"), ("AdGuard", "94.140.14.14"), ("Google", "8.8.8.8")];
 
-/// Server specs of every preset over every protocol.
 pub fn preset_specs() -> Vec<String> {
     PRESETS.iter().flat_map(|(_, ip)| [format!("https://{ip}/dns-query"), format!("tls://{ip}"), ip.to_string()]).collect()
 }
 
-/// TLS settings that trust only the bundled Mozilla roots, not certificates installed locally.
-pub static TLS: LazyLock<rustls::ClientConfig> = LazyLock::new(|| {
+/// Trusts only the bundled Mozilla roots, not certificates installed locally.
+pub fn tls_config(provider: rustls::crypto::CryptoProvider) -> rustls::ClientConfig {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("the provider supports the default versions")
         .with_root_certificates(roots)
         .with_no_client_auth()
-});
+}
 
-/// In order of preference.
+static TLS: LazyLock<rustls::ClientConfig> = LazyLock::new(|| tls_config(rustls::crypto::aws_lc_rs::default_provider()));
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Protocol {
     DoH,
@@ -123,7 +123,6 @@ impl Server {
         }
     }
 
-    /// The address if queries go there unencrypted.
     pub fn plain_addr(&self) -> Option<IpAddr> {
         match self.transport {
             Transport::Plain(a) => Some(a.ip()),
@@ -131,13 +130,11 @@ impl Server {
         }
     }
 
-    /// Provider name for presets, the address otherwise.
     pub fn name(&self) -> &str {
         let host = self.spec.split_once("://").map_or(&*self.spec, |x| x.1).split('/').next().unwrap_or_default();
         PRESETS.iter().find(|p| p.1 == host).map_or(host, |p| p.0)
     }
 
-    /// Sends a raw DNS message and returns the raw answer.
     pub async fn exchange(&self, query: &[u8]) -> io::Result<Vec<u8>> {
         if query.len() < 12 || query.len() > 0xFFFF {
             return Err(invalid("bad DNS query"));
@@ -261,7 +258,6 @@ async fn https(client: &reqwest::Client, url: &str, query: &[u8]) -> io::Result<
     Ok(answer)
 }
 
-/// Length-prefixed exchange used by TCP and TLS.
 async fn framed(s: &mut (impl AsyncRead + AsyncWrite + Unpin), query: &[u8]) -> io::Result<Vec<u8>> {
     s.write_all(&[&(query.len() as u16).to_be_bytes(), query].concat()).await?;
     s.flush().await?;

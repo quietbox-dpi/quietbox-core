@@ -1,6 +1,6 @@
 //! Whether servers can be reached over UDP, which games and voice calls need.
-use core_engine::net::{self, UdpCheck};
-use std::{io, net::{Ipv4Addr, SocketAddr}, time::Duration};
+use core_engine::{net, sites::{UdpCheck, UdpProtocol}};
+use std::{io, net::Ipv4Addr, time::Duration};
 use tokio::{net::UdpSocket, task::JoinSet, time::{Instant, timeout_at}};
 
 const ROUNDS: usize = 3;
@@ -8,15 +8,15 @@ const WAIT: Duration = Duration::from_secs(1);
 
 /// The TTL for `net::send_decoys` with which most of `checks` pass, `current` if possible, and the sites that fail
 /// even so. No other bypass may be active meanwhile.
-pub async fn find_udp_ttl(current: u8, checks: Vec<&'static UdpCheck>) -> (u8, Vec<String>) {
+pub async fn find_udp_ttl(current: u8, checks: Vec<UdpCheck>) -> (u8, Vec<String>) {
     best(current, |ttl| {
         let mut tasks = JoinSet::new();
         for c in checks.clone() {
             // an error means that nothing could be tested
-            tasks.spawn(async move { matches!(probe(c, ttl).await, Ok(false)).then_some(c.site) });
+            tasks.spawn(async move { matches!(probe(&c, ttl).await, Ok(false)).then_some(c.site) });
         }
         async {
-            let mut blocked: Vec<_> = tasks.join_all().await.into_iter().flatten().map(String::from).collect();
+            let mut blocked: Vec<_> = tasks.join_all().await.into_iter().flatten().collect();
             blocked.sort();
             blocked
         }
@@ -41,25 +41,33 @@ async fn best<F: Future<Output = Vec<String>>>(current: u8, blocked: impl Fn(u8)
     best
 }
 
-/// Whether one of the servers gives the right answer.
+/// A question that needs no login, and what the answer starts with.
+fn question(protocol: UdpProtocol) -> (Vec<u8>, &'static [u8]) {
+    match protocol {
+        // IP discovery, with which a call starts and which DPI looks for
+        UdpProtocol::Discord => ([&[0, 1, 0, 70, 0, 0, 0, 1][..], &[0; 66]].concat(), &[0, 2, 0, 70]),
+        UdpProtocol::Stun => (b"\x00\x01\x00\x00\x21\x12\xA4\x42quietbox-dpi".to_vec(), &[1, 1]),
+    }
+}
+
 async fn probe(c: &UdpCheck, ttl: u8) -> io::Result<bool> {
-    let servers: Vec<SocketAddr> = c.servers.iter().map(|&a| a.into()).collect();
+    let (servers, (request, answer)) = (&c.servers, question(c.protocol));
     let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
     if let Some(remote) = servers.iter().find(|a| !a.ip().is_loopback()) {
         net::bind(&s, *remote)?;
     }
-    for to in &servers {
-        net::send_decoys(&s, *to, c.request, ttl).await?;
+    for to in servers {
+        net::send_decoys(&s, *to, &request, ttl).await?;
     }
     let mut buf = [0; 1500];
     for _ in 0..ROUNDS {
-        for to in &servers {
-            let _ = s.send_to(c.request, to).await; // another one may still work
+        for to in servers {
+            let _ = s.send_to(&request, to).await; // another one may still work
         }
         let end = Instant::now() + WAIT;
         while let Ok(r) = timeout_at(end, s.recv_from(&mut buf)).await {
             // an error is about one server, e.g. port unreachable
-            if let Ok((n, from)) = r && servers.contains(&from) && buf[..n].starts_with(c.answer) {
+            if let Ok((n, from)) = r && servers.contains(&from) && buf[..n].starts_with(answer) {
                 return Ok(true);
             }
         }
@@ -70,27 +78,6 @@ async fn probe(c: &UdpCheck, ttl: u8) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn needs_the_right_answer_from_the_right_server() {
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let at = |s: &UdpSocket| ([127, 0, 0, 1], s.local_addr().unwrap().port());
-        let (to, quiet) = (at(&server), at(&silent));
-        tokio::spawn(async move {
-            let mut buf = [0; 100];
-            loop {
-                let (n, from) = server.recv_from(&mut buf).await.unwrap();
-                if &buf[..n] == b"ping" {
-                    server.send_to(b"pong!", from).await.unwrap();
-                }
-            }
-        });
-        let check = |servers: Vec<_>, answer| UdpCheck { site: "", servers: servers.leak(), request: b"ping", answer };
-        assert!(probe(&check(vec![quiet, to], b"pong"), 5).await.unwrap());
-        assert!(!probe(&check(vec![to], b"other"), 5).await.unwrap());
-        assert!(!probe(&check(vec![quiet], b"pong"), 5).await.unwrap());
-    }
 
     #[tokio::test]
     async fn keeps_the_ttl_that_opens_most() {

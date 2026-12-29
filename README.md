@@ -15,16 +15,12 @@ platform-specific.
 
 ## What goes where
 
-- This repo: the engine only. It is stateless: no config files, no OS paths, no
-  country presets, no user settings.
-- [quietbox-common](https://github.com/quietbox-dpi/quietbox-common): the config
-  format and the list of sites to test.
-- [quietbox-desktop](https://github.com/quietbox-dpi/quietbox-desktop): the
-  Linux app, the background service, firewall rules and packet queue.
+- This repo: the engine, and the configuration file the apps share.
+- [quietbox-common](https://github.com/quietbox-dpi/quietbox-common): the blocked sites to test, one TOML file.
+- The app repos: UI, background service, firewall rules.
 
 ## Build and test
 
-    cargo build
     cargo test
     cargo clippy --all-targets -- -D warnings
 
@@ -34,11 +30,8 @@ To try the DNS benchmark and blockcheck on your own connection (no root needed):
 
 ## Notes
 
-- The other repos pull this one in through git and pin it in their `Cargo.lock`.
-  They see a change only after it is pushed and they run `cargo update`.
-- `Profile` and `Strategy` are saved in users' config files. Changing how they
-  serialize, or rejecting a flag that used to parse, breaks existing configs.
-- The desktop app translates error messages by matching their text, so rewording
-  one here breaks its translation there.
-- The code is not formatted with rustfmt. Running `cargo fmt` rewrites almost
-  every file.
+- The apps' CI and releases build the newest pushed commit of this repo. Nothing to bump there.
+- `Config`, `Profile` and `Strategy` are users' config files. Renaming a key, or rejecting a flag that used to parse,
+  breaks existing ones.
+- The apps translate error messages by matching their text, so rewording one here breaks its translation there.
+- Don't run `cargo fmt`, it would rewrite almost every file.

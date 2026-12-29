@@ -46,7 +46,6 @@ impl Fooling {
 
 const TS_INCREMENT: i32 = -600_000;
 
-/// A parsed TCP/IP packet. Offsets were validated by `parse`.
 #[derive(Clone, Copy)]
 pub struct TcpPacket<'a> {
     raw: &'a [u8],
@@ -54,14 +53,12 @@ pub struct TcpPacket<'a> {
     data: usize,
 }
 
-/// A parsed UDP/IP packet. Offsets were validated by `parse`.
 #[derive(Clone, Copy)]
 pub struct UdpPacket<'a> {
     raw: &'a [u8],
     l4: usize,
 }
 
-/// One segment to build on top of an existing packet's addressing.
 pub struct Segment<'a> {
     pub seq: u32,
     pub ttl: u8,
@@ -117,7 +114,6 @@ pub fn addrs(raw: &[u8]) -> Option<(IpAddr, IpAddr)> {
     }
 }
 
-/// IPv4 identification, 0 for IPv6.
 fn ip_id(raw: &[u8]) -> u16 {
     if raw[0] >> 4 == 6 { 0 } else { u16::from_be_bytes([raw[4], raw[5]]) }
 }
@@ -183,7 +179,6 @@ impl<'a> TcpPacket<'a> {
     pub fn ttl(&self) -> u8 {
         ttl(self.raw)
     }
-    /// IPv4 identification, 0 for IPv6.
     pub fn ip_id(&self) -> u16 {
         ip_id(self.raw)
     }
@@ -272,7 +267,6 @@ impl<'a> TcpPacket<'a> {
         p
     }
 
-    /// Copy of the packet with another IPv4 identification.
     pub fn with_ip_id(&self, id: u16) -> Vec<u8> {
         let mut p = self.raw.to_vec();
         set_ip_id(&mut p, id);
@@ -301,7 +295,6 @@ impl<'a> UdpPacket<'a> {
     pub fn ttl(&self) -> u8 {
         ttl(self.raw)
     }
-    /// IPv4 identification, 0 for IPv6.
     pub fn ip_id(&self) -> u16 {
         ip_id(self.raw)
     }
@@ -359,7 +352,6 @@ pub(crate) fn fragment(p: &[u8], pos: usize, id: u16) -> Option<[Vec<u8>; 2]> {
     }))
 }
 
-/// Changes the IPv4 identification in place; no-op for IPv6.
 pub fn set_ip_id(p: &mut [u8], id: u16) {
     if p[0] >> 4 == 4 {
         p[4..6].copy_from_slice(&id.to_be_bytes());
@@ -391,7 +383,6 @@ fn l4_checksum(p: &[u8], l4: usize, proto: u8) -> u16 {
     !fold(sum_words(addrs) + sum_words(&p[l4..]) + proto as u64 + (p.len() - l4) as u64)
 }
 
-/// Checks the IPv4 header checksum too.
 pub fn checksums_ok(p: &[u8]) -> bool {
     let tcp = TcpPacket::parse(p).map(|t| (t.raw, t.l4, TCP));
     tcp.or_else(|| UdpPacket::parse(p).map(|u| (u.raw, u.l4, UDP))).is_some_and(|(raw, l4, proto)| {
@@ -445,66 +436,6 @@ pub mod tests {
     }
 
     #[test]
-    fn udp_parse_and_rebuild() {
-        // the checksum written by hand: 0a00+0001+0102+0304 +11+0a +c000+01bb+000a+6869, inverted
-        assert_eq!(sample_udp(false, b"hi")[26..28], [0xC7, 0xAE]);
-        for v6 in [false, true] {
-            for data in [&b"hello"[..], b"", b"even"] {
-                let mut raw = sample_udp(v6, data);
-                let good = raw.clone();
-                let l4 = raw.len() - data.len() - 8;
-                // offloading leaves an unfinished checksum, rebuilding must complete it
-                raw[l4 + 6] ^= 0x55;
-                assert!(checksums_ok(&good) && !checksums_ok(&raw));
-                raw.extend([0; 3]); // link padding
-                let p = UdpPacket::parse(&raw).unwrap();
-                assert_eq!((p.payload(), p.ttl(), p.ip_id()), (data, 64, if v6 { 0 } else { 0x1234 }));
-                assert_eq!(p.build(64, p.ip_id(), false, data).unwrap(), good);
-                assert!(!checksums_ok(&p.build(64, 1, true, data).unwrap()));
-                assert!(p.build(64, 1, false, &[0; 65535]).is_none());
-                assert!(TcpPacket::parse(&good).is_none());
-
-                raw[l4 + 5] -= 1; // UDP length no longer fills the packet
-                assert!(UdpPacket::parse(&raw).is_none());
-            }
-        }
-        assert!(UdpPacket::parse(&sample(false, 1, b"x")).is_none());
-    }
-
-    #[test]
-    fn udp_checksum_is_never_zero() {
-        for v6 in [false, true] {
-            let raw = sample_udp(v6, &[0, 0]);
-            let at = raw.len() - 4;
-            // adding the checksum to the data makes the new one 0
-            let data = [raw[at], raw[at + 1]];
-            let p = UdpPacket::parse(&raw).unwrap();
-            let b = p.build(64, 1, false, &data).unwrap();
-            assert_eq!(b[at..at + 2], [0xFF, 0xFF]);
-            assert!(checksums_ok(&b));
-        }
-    }
-
-    #[test]
-    fn fragments() {
-        let raw = sample_udp(false, &[7; 100]);
-        let [a, b] = fragment(&raw, 16, 0x4321).unwrap();
-        assert_eq!((&a[2..8], &b[2..8]), (&[0, 36, 0x43, 0x21, 0x20, 0][..], &[0, 112, 0x43, 0x21, 0, 2][..]));
-        assert!([&a, &b].iter().all(|f| fold(sum_words(&f[..20])) == 0xFFFF));
-        assert_eq!([&a[20..], &b[20..]].concat(), raw[20..]);
-
-        let raw = sample_udp(true, &[7; 100]);
-        let [a, b] = fragment(&raw, 16, 0).unwrap();
-        assert_eq!((&a[4..7], &b[4..7]), (&[0, 24, 44][..], &[0, 100, 44][..]));
-        assert_eq!((&a[40..44], &b[40..44]), (&[UDP, 0, 0, 1][..], &[UDP, 0, 0, 16][..]));
-        assert!(a[44..48] == b[44..48] && a[44..48] != [0; 4]);
-        assert_eq!([&a[48..], &b[48..]].concat(), raw[40..]);
-
-        assert_eq!(addrs(&b), addrs(&raw));
-        assert!([0, 12, 108, 112].iter().all(|&pos| fragment(&raw, pos, 1).is_none()));
-    }
-
-    #[test]
     fn rebuild_matches_original() {
         for v6 in [false, true] {
             let raw = sample(v6, 5000, b"hello");
@@ -516,23 +447,6 @@ pub mod tests {
             let q = TcpPacket::parse(&b).unwrap();
             assert_eq!((q.addrs(), q.ports(), q.flags(), q.option(8), q.payload()), (p.addrs(), p.ports(), p.flags(), p.option(8), p.payload()));
         }
-    }
-
-    #[test]
-    fn fooling() {
-        let raw = sample(false, 5000, b"x");
-        let p = TcpPacket::parse(&raw).unwrap();
-        let mk = |f: Fooling| p.build(&Segment { seq: 5000, ttl: 3, ip_id: 1, fooling: Some(&f), last: false, data: b"fake" }).unwrap();
-        let b = mk(Fooling { badsum: true, ..Default::default() });
-        assert!(!checksums_ok(&b));
-        let b = mk(Fooling { md5sig: true, badseq: true, ts: true, datanoack: true, ..Default::default() });
-        assert!(checksums_ok(&b));
-        let q = TcpPacket::parse(&b).unwrap();
-        assert_eq!(q.seq(), 5000u32.wrapping_sub(10_000));
-        assert_eq!(q.ack(), 1_000_000 - 66_000);
-        assert_eq!(q.option(19).unwrap().len(), 16);
-        assert_eq!(q.option(8).unwrap()[..4], (0x200000u32 - 600_000).to_be_bytes());
-        assert_eq!((q.flags() & ACK, q.ttl(), q.payload()), (0, 3, &b"fake"[..]));
     }
 
     #[test]

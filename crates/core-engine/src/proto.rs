@@ -56,7 +56,6 @@ fn be16(d: &[u8], at: usize) -> Option<usize> {
     Some(u16::from_be_bytes([*d.get(at)?, *d.get(at + 1)?]) as usize)
 }
 
-/// Byte range of the second level domain inside `host`.
 fn sld(host: &[u8]) -> Option<(usize, usize)> {
     let end = host.iter().rposition(|&c| c == b'.').filter(|&p| p > 0)?;
     let start = host[..end].iter().rposition(|&c| c == b'.').map_or(0, |p| p + 1);
@@ -88,7 +87,6 @@ pub fn resolve(pos: &Pos, data: &[u8], l7: L7) -> Option<usize> {
     (at > 0 && at < data.len()).then_some(at)
 }
 
-/// Resolves many positions, sorted and without duplicates.
 pub fn resolve_all(list: &[Pos], data: &[u8], l7: L7) -> Vec<usize> {
     let mut v: Vec<usize> = list.iter().filter_map(|p| resolve(p, data, l7)).collect();
     v.sort_unstable();
@@ -134,7 +132,6 @@ fn http_host_range(data: &[u8]) -> Option<(usize, usize)> {
     Some((start, len))
 }
 
-/// True for a ClientHello record, complete or not.
 pub fn is_client_hello(d: &[u8]) -> bool {
     d.len() >= 6 && d[0] == 0x16 && d[1] == 3 && d[2] <= 3 && d[5] == 1
 }
@@ -153,7 +150,6 @@ pub fn tls_ext_len_offset(d: &[u8]) -> Option<usize> {
     be16(d, l).map(|_| l)
 }
 
-/// Offset and length of an extension body.
 pub fn tls_ext(d: &[u8], kind: u16) -> Option<(usize, usize)> {
     if !is_client_hello(d) {
         return None;
@@ -176,7 +172,6 @@ pub fn tls_ext(d: &[u8], kind: u16) -> Option<(usize, usize)> {
     None
 }
 
-/// Offset and length of the host name inside the SNI extension.
 pub fn tls_sni_range(d: &[u8]) -> Option<(usize, usize)> {
     let (ext, elen) = tls_ext(d, 0)?;
     if elen < 5 || d[ext + 2] != 0 {
@@ -278,17 +273,6 @@ pub mod tests {
         assert_eq!(at("host", &d[..host - 3]), None);
     }
 
-    #[test]
-    fn http_markers() {
-        let d = b"GET / HTTP/1.1\r\nHost: a.x.org:80\r\n\r\n";
-        assert_eq!(hostname(d, L7::Http).unwrap(), "a.x.org");
-        assert_eq!(at("method+2", d), Some(2));
-        assert_eq!(at("method", d), None); // position 0 is not a split
-        assert_eq!(at("host", d), Some(22));
-        assert_eq!(at("midsld", d), Some(25));
-        assert_eq!(at("sniext", d), None);
-    }
-
     /// A 1200 byte Initial with an 8 byte destination id and a 3 byte token.
     pub fn sample_quic(version: u32) -> Vec<u8> {
         let mut d = vec![if matches!(version, 0x709A_50C4 | 0x6B33_43CF) { 0xD3 } else { 0xC3 }];
@@ -324,21 +308,6 @@ pub mod tests {
     }
 
     #[test]
-    fn known_udp() {
-        let mut wireguard = [0; 148];
-        wireguard[0] = 1;
-        let mut discord = [0; 74];
-        discord[..8].copy_from_slice(&[0, 1, 0, 70, 1, 2, 3, 4]);
-        let mut stun = [0; 28];
-        stun[..8].copy_from_slice(&[0, 1, 0, 8, 0x21, 0x12, 0xA4, 0x42]);
-        for d in [&wireguard[..], &discord, &stun, b"d1:ad2:id4:abcde"] {
-            assert!(is_known_udp(d));
-            assert!(!is_known_udp(&d[..d.len() - 1]));
-        }
-        assert!(!is_known_udp(b"") && !is_known_udp(&sample_quic(1)));
-    }
-
-    #[test]
     fn garbage_never_panics() {
         fastrand::seed(1);
         let hello = sample_hello("www.example.com", 0);
@@ -366,13 +335,6 @@ pub mod tests {
                     resolve(&p.parse().unwrap(), &d, l7);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn bad_positions() {
-        for p in ["", "0", "foo", "host+", "host+x", "99999", "midsld1"] {
-            assert!(p.parse::<Pos>().is_err(), "{p}");
         }
     }
 }

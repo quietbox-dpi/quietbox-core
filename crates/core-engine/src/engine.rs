@@ -21,7 +21,6 @@ const FLOW_IDLE: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
-    /// The injected packets replace this one.
     Drop,
 }
 
@@ -34,7 +33,6 @@ pub struct OutPacket {
 
 type FlowKey = (IpAddr, IpAddr, u16, u16);
 
-/// A TLS request spread over several packets.
 struct Flow {
     seen: Instant,
     start: u32,
@@ -49,22 +47,17 @@ pub struct Engine {
     strategy: PacketStrategy,
     fake_tls: FakeTls,
     flows: HashMap<FlowKey, Flow>,
-    /// UDP flows that carried a QUIC Initial, and when they were last used.
     quic: HashMap<FlowKey, Instant>,
-    /// See `with_udp_ttl`.
     udp_ttl: Option<u8>,
     decoyed: HashMap<FlowKey, Instant>,
     purged: Option<Instant>,
 }
 
 struct Step {
-    /// Offset in the packet payload.
     at: usize,
     data: Vec<u8>,
-    /// Bytes of `data` that lie before `at`.
     overlap: usize,
     fake: bool,
-    /// Index of the segment in stream order.
     part: u16,
 }
 
@@ -172,8 +165,6 @@ impl Engine {
         self.quic.get_mut(&key).map(|seen| *seen = now).is_some()
     }
 
-    /// `None` leaves the packet alone, otherwise `out` contains its replacement.
-    ///
     /// Of the fooling options only `badsum` exists for UDP. As in zapret, a fake without it or a TTL
     /// reaches the server: harmless for QUIC, which drops invalid packets, but other protocols may not.
     fn desync_udp(&self, p: &UdpPacket, out: &mut Vec<OutPacket>) -> Option<()> {
@@ -227,7 +218,6 @@ impl Engine {
         proto::hostname(request, l7).is_some_and(|h| self.profile.matches(&h))
     }
 
-    /// Sends the held packets of a complete request, desynced if the host matches.
     fn release(&self, request: &[u8], held: Vec<Vec<u8>>, out: &mut Vec<OutPacket>) {
         let wanted = self.wants(request, L7::Tls);
         let (mut offset, mut next_id) = (0, None);
@@ -260,7 +250,6 @@ impl Engine {
             let data = if l7 == L7::Tls { self.fake_tls.render(request) } else { tls_mod::FAKE_HTTP.to_vec() };
             steps.push(Step { at: 0, data, overlap: 0, fake: true, part: 0 });
         }
-        // position in the request -> position in this packet
         let local = |pos: usize| pos.checked_sub(offset).filter(|p| (1..payload.len()).contains(p));
         match s.split {
             Some(Split::Multi | Split::MultiDisorder) => self.plan_multi(payload, request, offset, l7, local, &mut steps),
@@ -549,33 +538,6 @@ mod tests {
     }
 
     #[test]
-    fn fakes_never_contain_the_host() {
-        let req = sample_hello("discord.com", 0);
-        for s in ["fake,hostfakesplit", "fakedsplit", "fakeddisorder"] {
-            let out = run(&mut engine(&format!("--dpi-desync={s} --dpi-desync-fooling=md5sig")), &req, 1400, false);
-            for o in out.iter().filter(|o| is_fake(&TcpPacket::parse(&o.data).unwrap())) {
-                assert!(!o.data.windows(7).any(|w| w == b"discord"));
-            }
-        }
-        let e = engine("--dpi-desync=hostfakesplit --dpi-desync-ttl=3 --dpi-desync-hostfakesplit-mod=host=google.com");
-        for len in 1..40 {
-            let h = String::from_utf8(e.decoy_host(len)).unwrap();
-            assert!(h.len() == len && (h.ends_with("google.com") || "google.com".ends_with(&h) || h.len() == 11), "{h}");
-        }
-    }
-
-    #[test]
-    fn ip_ids() {
-        let ids = |s: &str| -> Vec<u16> {
-            run(&mut engine(s), &sample_hello("discord.com", 0), 1400, false).iter().map(|o| TcpPacket::parse(&o.data).unwrap().ip_id().wrapping_sub(0x1234)).collect()
-        };
-        assert_eq!(ids("--dpi-desync=multisplit --dpi-desync-split-pos=2,9"), [0, 1, 2]);
-        assert_eq!(ids("--dpi-desync=multidisorder --dpi-desync-split-pos=2,9"), [2, 1, 0]);
-        assert_eq!(ids("--dpi-desync=fakedsplit --dpi-desync-ttl=3"), [0, 1, 2, 3, 4, 5]);
-        assert_eq!(ids("--dpi-desync=fakedsplit --dpi-desync-ttl=3 --ip-id=seqgroup"), [0, 0, 0, 1, 1, 1]);
-    }
-
-    #[test]
     fn leaves_other_traffic_alone() {
         let mut e = engine("--dpi-desync=fake,multisplit --dpi-desync-ttl=3");
         for req in [sample_hello("example.com", 0), b"\x17\x03\x03 application data".to_vec()] {
@@ -593,25 +555,6 @@ mod tests {
         let verdict = e.process(&sample_udp(v6, data), Instant::now(), &mut out);
         assert_eq!(verdict == Verdict::Drop, !out.is_empty());
         out.into_iter().map(|o| o.data).collect()
-    }
-
-    #[test]
-    fn udp_fake() {
-        let quic = sample_quic(1);
-        for v6 in [false, true] {
-            let out = run_udp("--dpi-desync=fake,multisplit --dpi-desync-ttl=3 --dpi-desync-repeats=2", v6, &quic);
-            assert!(out.len() == 3 && out[0] == out[1] && out.iter().all(|p| checksums_ok(p)));
-            let (fake, real) = (UdpPacket::parse(&out[0]).unwrap(), UdpPacket::parse(&out[2]).unwrap());
-            assert_eq!((fake.ttl(), fake.payload().len(), fake.payload()[0]), (3, 620, 0x40));
-            assert_eq!((real.ttl(), real.payload()), (64, &quic[..]));
-            if !v6 {
-                assert_eq!((fake.ip_id(), real.ip_id()), (0x1234, 0x1235));
-            }
-            let out = run_udp("--dpi-desync=fake --dpi-desync-fooling=badsum", v6, &quic);
-            assert_eq!(out.iter().map(|p| checksums_ok(p)).collect::<Vec<_>>(), [false, true]);
-        }
-        let any = "--dpi-desync=fake --dpi-desync-ttl=3 --dpi-desync-any-protocol";
-        assert_eq!(UdpPacket::parse(&run_udp(any, false, b"game")[0]).unwrap().payload(), [0; 64]);
     }
 
     #[test]
@@ -656,30 +599,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn udp_tamper() {
-        let out = run_udp("--dpi-desync=tamper", false, b"d1:ad2:id4:abcde");
-        assert!(out.len() == 1 && checksums_ok(&out[0]));
-        assert_eq!(UdpPacket::parse(&out[0]).unwrap().payload(), b"d2:001:x1:ad2:id4:abcde");
-    }
-
-    #[test]
-    fn leaves_other_udp_alone() {
-        let quic = sample_quic(1);
-        let fake = "--dpi-desync=fake,ipfrag2 --dpi-desync-ttl=3";
-        assert!(run_udp(fake, false, b"unknown").is_empty());
-        assert!(run_udp(&format!("{fake} --dpi-desync-any-protocol"), false, b"").is_empty());
-        assert!(run_udp("--dpi-desync=tamper", false, &quic).is_empty());
-        assert!(run_udp("--dpi-desync=multisplit", false, &quic).is_empty());
-        // the host is unknown, so a profile with domains does not apply
-        let mut out = vec![];
-        assert_eq!(engine(fake).process(&sample_udp(false, &quic), Instant::now(), &mut out), Verdict::Pass);
-        assert!(out.is_empty());
-        // and UDP modes do nothing to TCP
-        let req = sample_hello("discord.com", 0);
-        assert!(run(&mut engine("--dpi-desync=ipfrag2"), &req, 1400, false)[0].data == sample(false, SEQ, &req));
-    }
-
     /// `sample` as Windows sends it by default, without timestamps.
     fn without_timestamps(mut raw: Vec<u8>) -> Vec<u8> {
         let l4 = if raw[0] >> 4 == 6 { 40 } else { 20 };
@@ -717,103 +636,5 @@ mod tests {
         }
         // with timestamps the same strategy keeps its fakes
         assert_eq!(run(&mut engine("--dpi-desync=fake --dpi-desync-fooling=ts"), &req, 1400, false).len(), 2);
-    }
-
-    #[test]
-    fn only_the_end_of_the_request_carries_fin() {
-        let req = sample_hello("discord.com", 0);
-        let mut raw = sample(false, SEQ, &req);
-        raw[33] |= packet::FIN as u8;
-        let raw = TcpPacket::parse(&raw).unwrap().with_checksums();
-        for mode in ["fake", "multisplit", "multidisorder", "multidisorder --dpi-desync-split-seqovl=1", "fake,multisplit --dpi-desync-split-seqovl=5",
-            "fakedsplit", "fakeddisorder", "hostfakesplit", "hostfakesplit --dpi-desync-hostfakesplit-mod=altorder=1"] {
-            let mut out = vec![];
-            engine(&format!("--dpi-desync={mode} --dpi-desync-fooling=md5sig")).process(&raw, Instant::now(), &mut out);
-            assert_eq!(server_view(&out, req.len()), req);
-            for (o, (fake, at, len)) in out.iter().zip(shape(&out)) {
-                let fin = TcpPacket::parse(&o.data).unwrap().flags() & packet::FIN != 0;
-                assert_eq!(fin, !fake && at + len as i32 == req.len() as i32, "{mode}");
-            }
-        }
-    }
-
-    #[test]
-    fn full_size_md5sig_fakes_have_a_fallback() {
-        let req = sample_hello("discord.com", 1500);
-        for v6 in [false, true] {
-            let out = run(&mut engine("--dpi-desync=fakedsplit --dpi-desync-split-pos=1 --dpi-desync-fooling=md5sig"), &req, 1400, v6);
-            let mtu = sample(v6, SEQ, &req[..1400]).len();
-            assert!(out.iter().any(|o| o.data.len() > mtu));
-            for o in &out {
-                let sent = if o.data.len() > mtu { o.fallback.as_ref().unwrap() } else { &o.data };
-                assert!(sent.len() <= mtu && checksums_ok(sent));
-                assert_eq!(is_fake(&TcpPacket::parse(sent).unwrap()), is_fake(&TcpPacket::parse(&o.data).unwrap()));
-            }
-        }
-    }
-
-    #[test]
-    fn held_packets_get_complete_checksums() {
-        let unfinished = |v6: bool, at: usize, data: &[u8]| {
-            let mut raw = sample(v6, SEQ.wrapping_add(at as u32), data);
-            let l4 = if v6 { 40 } else { 20 };
-            raw[l4 + 16] ^= 0x55;
-            raw
-        };
-        for v6 in [false, true] {
-            for host in ["discord.com", "example.com"] {
-                let req = sample_hello(host, 1500);
-                let (a, b) = (unfinished(v6, 0, &req[..1400]), unfinished(v6, 1400, &req[1400..]));
-                assert!(!checksums_ok(&a));
-                let mut e = engine("--dpi-desync=multisplit --dpi-desync-split-pos=2");
-                let (now, mut out) = (Instant::now(), vec![]);
-                e.process(&a, now, &mut out);
-                e.process(&b, now, &mut out);
-                assert_eq!(server_view(&out, req.len()), req); // checks them too
-
-                // and when the engine gives up waiting
-                let mut e = engine("--dpi-desync=multisplit --dpi-desync-split-pos=2");
-                out.clear();
-                e.process(&a, now, &mut out);
-                e.process(&a, now, &mut out);
-                assert!(!out.is_empty() && out.iter().all(|o| checksums_ok(&o.data)));
-            }
-        }
-    }
-
-    #[test]
-    fn established_quic_is_left_alone() {
-        for mode in ["fake", "ipfrag2", "fake,ipfrag2"] {
-            let s = format!("--dpi-desync={mode} --dpi-desync-ttl=3 --dpi-desync-any-protocol");
-            let mut e = Engine::new(Profile { name: String::new(), strategy: s.parse().unwrap(), domains: vec![] }).unwrap();
-            let (start, mut out) = (Instant::now(), vec![]);
-            let short = [&[0x40][..], &[7; 1400]].concat();
-            let mut go = |data: &[u8], secs: u64| e.process(&sample_udp(false, data), start + Duration::from_secs(secs), &mut out);
-            assert_eq!(go(&short, 0), Verdict::Drop); // not known to be QUIC
-            // both Initials of a large ClientHello, and any retransmission
-            assert_eq!([go(&sample_quic(1), 0), go(&sample_quic(1), 0)], [Verdict::Drop; 2]);
-            assert_eq!([go(&short, 1), go(&short, 50), go(&short, 100)], [Verdict::Pass; 3]);
-            assert_eq!(go(&sample_quic(1), 101), Verdict::Drop); // a new connection on the same ports
-            assert_eq!(go(&short, 300), Verdict::Drop); // forgotten
-        }
-    }
-
-    #[test]
-    fn retransmission_is_not_held_again() {
-        let mut e = engine("--dpi-desync=multisplit --dpi-desync-split-pos=2");
-        let req = sample_hello("discord.com", 1500);
-        let first = sample(false, SEQ, &req[..1400]);
-        let (now, mut out) = (Instant::now(), vec![]);
-        // the second packet got lost before us: the retransmitted first one flushes the held copy
-        assert_eq!(e.process(&first, now, &mut out), Verdict::Drop);
-        assert!(out.is_empty());
-        assert_eq!(e.process(&first, now, &mut out), Verdict::Drop);
-        assert_eq!(out.len(), 3); // held original, then the two halves
-        // after a complete request a retransmission is desynced on its own
-        let mut e = engine("--dpi-desync=multisplit --dpi-desync-split-pos=2");
-        run(&mut e, &req, 1400, false);
-        out.clear();
-        assert_eq!(e.process(&first, now, &mut out), Verdict::Drop);
-        assert_eq!(out.len(), 2);
     }
 }

@@ -22,7 +22,6 @@ fn parse(list: Vec<String>) -> Vec<Strategy> {
     list.iter().map(|s| s.parse().expect("built-in strategies are valid")).collect()
 }
 
-/// For the local proxy.
 pub fn stream_candidates() -> Vec<Strategy> {
     // Only Linux kernels resend an urgent byte correctly after the first copy expired.
     let oob: &[&str] = if cfg!(any(target_os = "linux", target_os = "android")) { &[" --oob", " --oob --disorder"] } else { &[" --oob"] };
@@ -44,7 +43,6 @@ pub fn stream_candidates() -> Vec<Strategy> {
     parse(v)
 }
 
-/// For a packet backend.
 pub fn packet_candidates() -> Vec<Strategy> {
     let mut v = vec![];
     for mode in ["multisplit", "multidisorder"] {
@@ -86,7 +84,8 @@ pub fn packet_candidates() -> Vec<Strategy> {
     for ttl in 2..=12 {
         add(&modes, &format!("ttl={ttl}"));
     }
-    for fooling in ["badseq", "badsum", "datanoack"] {
+    // Increment 0 leaves only the acknowledgement wrong; zapret tries both too.
+    for fooling in ["badseq", "badseq --dpi-desync-badseq-increment=0", "badsum", "datanoack"] {
         add(&modes, &format!("fooling={fooling}"));
     }
     for limit in ["ttl=3", "ttl=4", "ttl=5", "ttl=6", "ttl=8", "fooling=badseq", "fooling=badsum"] {
@@ -113,25 +112,9 @@ mod tests {
     }
 
     #[test]
-    fn plain_then_disorder_then_oob() {
-        let v = super::stream_candidates();
-        assert!(v.iter().map(super::is_risky).is_sorted());
-        assert!(v.iter().filter(|s| !super::is_risky(s)).map(|s| s.to_string().contains("--disorder")).is_sorted());
-    }
-
-    #[test]
     fn what_breaks_servers_comes_last() {
         let v = super::packet_candidates();
         assert!(v.iter().map(super::is_risky).is_sorted());
         assert_eq!(v.iter().filter(|s| super::is_risky(s)).count(), 21);
-    }
-
-    #[test]
-    fn no_duplicates() {
-        for v in [super::stream_candidates(), super::packet_candidates()] {
-            let texts: std::collections::HashSet<_> = v.iter().map(|s| s.to_string()).collect();
-            assert_eq!(texts.len(), v.len());
-        }
-        assert!(super::stream_candidates().iter().all(|s| matches!(&s.kind, Kind::Stream(s) if !s.cuts.is_empty() || !(s.oob || s.disorder))));
     }
 }

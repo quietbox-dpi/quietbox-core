@@ -6,22 +6,37 @@ mod udp;
 pub use candidates::{packet_candidates, stream_candidates};
 pub use udp::find_udp_ttl;
 
-use core_engine::{config::Profile, proxy::{self, Resolve}, strategy::Strategy};
-use dns_resolver::{Server, TLS};
-use std::{future::Future, io, net::{IpAddr, SocketAddr}, sync::Arc, time::Duration};
+use core_engine::{config::Profile, proxy::{self, Resolve}, sites, strategy::Strategy};
+use dns_resolver::Server;
+use std::{future::Future, io, net::{IpAddr, SocketAddr}, sync::{Arc, LazyLock}, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::{AbortHandle, JoinSet},
     time::{Instant, timeout, timeout_at},
 };
-use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{ClientConfig, client::Resumption, crypto::{CryptoProvider, aws_lc_rs}, pki_types::ServerName},
+};
 
 const TIMEOUT: Duration = Duration::from_secs(4);
-/// A strategy has to work this many times in a row; DPI boxes miss a connection now and then.
-const ATTEMPTS: usize = 2;
+/// This many sites may fail once because of the network, not the strategy.
+const HICCUPS: usize = 2;
 /// How long to look for a faster strategy after the first one with which everything works.
 const COMPARE: Duration = Duration::from_secs(120);
+
+/// The ClientHello of browsers, with a post-quantum key that makes it span two packets, and the small one of games and
+/// older apps. A strategy may get only one of them past the DPI. Every connection is a new session, as resuming one
+/// changes the ClientHello.
+static HELLOS: LazyLock<[Arc<ClientConfig>; 2]> = LazyLock::new(|| {
+    let small = CryptoProvider { kx_groups: vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1], ..aws_lc_rs::default_provider() };
+    [aws_lc_rs::default_provider(), small].map(|provider| {
+        let mut c = dns_resolver::tls_config(provider);
+        c.resumption = Resumption::disabled();
+        Arc::new(c)
+    })
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -31,7 +46,6 @@ pub enum Status {
     ConnectFailed,
     Reset,
     Timeout,
-    /// Somebody else answered, e.g. a block page.
     BadCertificate,
     TlsFailed,
 }
@@ -57,19 +71,16 @@ impl std::fmt::Display for Status {
     }
 }
 
-/// How probes reach the network while a strategy is active.
 #[derive(Clone, Copy, Debug)]
 pub enum Route {
     Direct,
     Socks(SocketAddr),
 }
 
-/// Activates one strategy at a time for all hosts.
 pub trait Runner: Send {
     fn start(&mut self, s: &Strategy) -> impl Future<Output = io::Result<Route>> + Send;
 }
 
-/// Runs stream strategies in the local proxy.
 #[derive(Default)]
 pub struct ProxyRunner(Option<AbortHandle>);
 
@@ -98,10 +109,8 @@ impl Drop for ProxyRunner {
 
 #[derive(Clone, Debug)]
 pub enum Event {
-    /// Result without any bypass.
     Baseline(String, Status),
     Trying { index: usize, total: usize, strategy: String },
-    /// Result with the current strategy, for a blocked domain.
     Probe(String, Status),
 }
 
@@ -112,9 +121,33 @@ pub struct Report {
     pub winner: Option<(Strategy, Vec<String>)>,
 }
 
+/// A `Report` about sites instead of all their hosts.
+pub struct Summary {
+    pub sites: Vec<(String, Status)>,
+    pub blocked: usize,
+    pub opened: Vec<String>,
+    /// Blocked by DNS or address, which no strategy solves.
+    pub unfixable: usize,
+}
+
 impl Report {
-    pub fn blocked(&self) -> usize {
-        self.baseline.iter().filter(|b| b.1.is_dpi()).count()
+    /// A site is as good as its worst host.
+    pub fn summary(&self, sites: &[String]) -> Summary {
+        let opened = self.winner.as_ref().map_or(&[][..], |w| &w.1);
+        let rank = |s: &Status| if s.is_dpi() { 2 } else { (*s != Status::Ok) as u8 };
+        let mut summary = Summary { sites: vec![], blocked: 0, opened: vec![], unfixable: 0 };
+        for site in sites {
+            let hosts = || sites::hosts_of(site).filter_map(|h| self.baseline.iter().find(|b| b.0 == h));
+            let Some(before) = hosts().map(|b| b.1).max_by_key(rank) else { continue };
+            let after = hosts().map(|b| if opened.contains(&b.0) { Status::Ok } else { b.1 }).max_by_key(rank).unwrap_or(before);
+            summary.blocked += before.is_dpi() as usize;
+            summary.unfixable += (after != Status::Ok && !after.is_dpi()) as usize;
+            if before.is_dpi() && after == Status::Ok {
+                summary.opened.push(site.clone());
+            }
+            summary.sites.push((site.clone(), after));
+        }
+        summary
     }
 }
 
@@ -122,6 +155,33 @@ impl Report {
 /// and earlier candidates are less intrusive.
 fn beats(new: (usize, Duration), best: (usize, Duration)) -> bool {
     new.0 > best.0 || (new.0 == best.0 && new.1 * 10 < best.1 * 9)
+}
+
+type Target = (String, Vec<IpAddr>);
+
+/// The hosts that work, and how long their connections took in total. With `deadline`, stops there or at the first failure.
+async fn test_all(targets: &[Target], blocked: &[String], route: Route, deadline: Option<Instant>, on_event: &mut impl FnMut(Event)) -> (Vec<String>, Duration) {
+    let mut tasks = JoinSet::new();
+    for (host, ips) in targets.iter().cloned() {
+        tasks.spawn(async move {
+            let (status, time) = check(&host, &ips, route).await;
+            (host, status, time)
+        });
+    }
+    let (mut working, mut total) = (vec![], Duration::ZERO);
+    let end = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+    while let Ok(Some(Ok((host, status, time)))) = timeout_at(end, tasks.join_next()).await {
+        if blocked.contains(&host) {
+            on_event(Event::Probe(host.clone(), status));
+        }
+        if status == Status::Ok {
+            working.push(host);
+            total += time;
+        } else if deadline.is_some() {
+            break;
+        }
+    }
+    (working, total)
 }
 
 /// Probes every domain, then tries `candidates` and picks the fastest of those with which most domains work. The ones that
@@ -138,10 +198,14 @@ pub async fn scan(
     for (i, d) in domains.iter().cloned().enumerate() {
         let resolver = resolver.clone();
         tasks.spawn(async move {
-            let Ok(ips) = resolver.lookup(&d).await else { return (i, d, vec![], Status::DnsFailed) };
-            let mut status = probe(&d, &ips, Route::Direct).await;
+            let mut ips = resolver.lookup(&d).await;
+            if ips.is_err() {
+                ips = resolver.lookup(&d).await;
+            }
+            let Ok(ips) = ips else { return (i, d, vec![], Status::DnsFailed) };
+            let mut status = check(&d, &ips, Route::Direct).await.0;
             if status != Status::Ok {
-                status = probe(&d, &ips, Route::Direct).await; // not a one-off failure
+                status = check(&d, &ips, Route::Direct).await.0; // not a one-off failure
             }
             (i, d, ips, status)
         });
@@ -154,7 +218,7 @@ pub async fn scan(
     all.sort_by_key(|r| r.0);
     let baseline = all.iter().map(|r| (r.1.clone(), r.3)).collect();
     let blocked: Vec<String> = all.iter().filter(|r| r.3.is_dpi()).map(|r| r.1.clone()).collect();
-    let tested: Vec<(String, Vec<IpAddr>)> = all.into_iter().filter(|r| r.3.is_dpi() || r.3 == Status::Ok).map(|r| (r.1, r.2)).collect();
+    let tested: Vec<Target> = all.into_iter().filter(|r| r.3.is_dpi() || r.3 == Status::Ok).map(|r| (r.1, r.2)).collect();
 
     let mut winner: Option<(Strategy, Vec<String>)> = None;
     // what works without a strategy
@@ -176,53 +240,49 @@ pub async fn scan(
         };
         let started = Instant::now();
         // one that takes far longer than the best is not faster
-        let deadline = started + complete.map_or(Duration::from_secs(3600), |c| c.1 * 2);
-        let mut tasks = JoinSet::new();
-        for (d, ips) in tested.clone() {
-            tasks.spawn(async move {
-                let mut fastest = Duration::MAX;
-                for _ in 0..ATTEMPTS {
-                    let start = Instant::now();
-                    let status = probe(&d, &ips, route).await;
-                    if status != Status::Ok {
-                        return (d, status, fastest);
-                    }
-                    fastest = fastest.min(start.elapsed());
-                }
-                (d, Status::Ok, fastest)
-            });
+        let deadline = complete.map(|c| started + c.1 * 2);
+        let (first, time) = test_all(&tested, &blocked, route, deadline, &mut on_event).await;
+        let took = started.elapsed();
+        let promising = match complete {
+            Some(_) => beats((first.len(), time), best),
+            None => first.len() + HICCUPS >= best.0 && first.iter().any(|h| blocked.contains(h)),
+        };
+        if !promising {
+            continue;
         }
-        let (mut opened, mut works, mut time) = (vec![], 0, Duration::ZERO);
-        while let Ok(Some(Ok((d, status, fastest)))) = timeout_at(deadline, tasks.join_next()).await {
-            let was_blocked = blocked.contains(&d);
-            if was_blocked {
-                on_event(Event::Probe(d.clone(), status));
-            }
-            if status == Status::Ok {
-                works += 1;
-                time += fastest;
-                if was_blocked {
-                    opened.push(d);
-                }
-            } else if complete.is_some() {
-                break; // the best one opens this too
-            }
-        }
-        let new = (works, time);
+        // DPI boxes miss a connection now and then, and networks lose one: two results out of three count
+        let (second, _) = test_all(&tested, &blocked, route, None, &mut on_event).await;
+        let unsure: Vec<Target> = tested.iter().filter(|t| first.contains(&t.0) != second.contains(&t.0)).cloned().collect();
+        let (third, _) = test_all(&unsure, &blocked, route, None, &mut on_event).await;
+        let works = |h: &String| third.contains(h) || (first.contains(h) && second.contains(h));
+        let new = (tested.iter().filter(|t| works(&t.0)).count(), time);
         if beats(new, best) {
             if new.0 == tested.len() {
-                complete = Some((complete.map_or_else(Instant::now, |c| c.0), started.elapsed()));
+                complete = Some((complete.map_or_else(Instant::now, |c| c.0), took));
             }
-            opened.sort_by_key(|d| blocked.iter().position(|b| b == d));
             best = new;
-            winner = Some((s.clone(), opened));
+            winner = Some((s.clone(), blocked.iter().filter(|h| works(h)).cloned().collect()));
         }
     }
     Ok(Report { baseline, winner })
 }
 
-/// One HTTPS request with a verified certificate.
+async fn check(host: &str, ips: &[IpAddr], route: Route) -> (Status, Duration) {
+    let start = Instant::now();
+    for hello in HELLOS.iter() {
+        let status = probe_with(hello, host, ips, route).await;
+        if status != Status::Ok {
+            return (status, start.elapsed());
+        }
+    }
+    (Status::Ok, start.elapsed())
+}
+
 pub async fn probe(host: &str, ips: &[IpAddr], route: Route) -> Status {
+    probe_with(&HELLOS[0], host, ips, route).await
+}
+
+async fn probe_with(hello: &Arc<ClientConfig>, host: &str, ips: &[IpAddr], route: Route) -> Status {
     let mut tcp = None;
     for ip in ips.iter().take(3) {
         if let Ok(Ok(s)) = timeout(TIMEOUT, connect(SocketAddr::new(*ip, 443), route)).await {
@@ -231,7 +291,7 @@ pub async fn probe(host: &str, ips: &[IpAddr], route: Route) -> Status {
         }
     }
     let Some(tcp) = tcp else { return Status::ConnectFailed };
-    match timeout(TIMEOUT, request(host, tcp)).await {
+    match timeout(TIMEOUT, request(hello, host, tcp)).await {
         Err(_) => Status::Timeout,
         Ok(Ok(())) => Status::Ok,
         Ok(Err(e)) => match e.kind() {
@@ -258,9 +318,9 @@ async fn connect(addr: SocketAddr, route: Route) -> io::Result<TcpStream> {
     if reply[3] == 0 { Ok(s) } else { Err(io::ErrorKind::HostUnreachable.into()) }
 }
 
-async fn request(host: &str, tcp: TcpStream) -> io::Result<()> {
+async fn request(hello: &Arc<ClientConfig>, host: &str, tcp: TcpStream) -> io::Result<()> {
     let name = ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
-    let mut s = TlsConnector::from(Arc::new(TLS.clone())).connect(name, tcp).await?;
+    let mut s = TlsConnector::from(hello.clone()).connect(name, tcp).await?;
     s.write_all(format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n").as_bytes()).await?;
     let mut head = [0; 5];
     s.read_exact(&mut head).await?;
@@ -283,8 +343,13 @@ mod tests {
     }
 
     #[test]
-    fn counts_only_inspection_as_blocked() {
-        let r = Report { baseline: vec![("discord.com".into(), Status::Reset), ("a.com".into(), Status::ConnectFailed), ("b.com".into(), Status::Ok)], winner: None };
-        assert_eq!(r.blocked(), 1);
+    fn a_site_is_open_only_with_all_its_hosts() {
+        let sites = ["discord.com", "roblox.com", "saily.com"].map(String::from);
+        let baseline = [("discord.com", Status::Reset), ("cdn.discordapp.com", Status::Timeout), ("roblox.com", Status::Reset), ("c0.rbxcdn.com", Status::Reset), ("saily.com", Status::ConnectFailed)];
+        let opened = ["discord.com", "cdn.discordapp.com", "roblox.com"].map(String::from).to_vec();
+        let report = Report { baseline: baseline.map(|(h, s)| (h.to_string(), s)).to_vec(), winner: Some(("--split-pos=2".parse().unwrap(), opened)) };
+        let s = report.summary(&sites);
+        assert_eq!((s.blocked, s.unfixable, s.opened), (2, 1, vec!["discord.com".to_string()]));
+        assert_eq!(s.sites.iter().map(|s| s.1).collect::<Vec<_>>(), [Status::Ok, Status::Reset, Status::ConnectFailed]);
     }
 }

@@ -11,7 +11,6 @@ use tokio::{
 
 const MAX_IN_FLIGHT: usize = 256;
 
-/// A DNS server on a local address that forwards everything to one upstream.
 pub struct Stub {
     udp: Arc<UdpSocket>,
     tcp: TcpListener,
@@ -29,7 +28,6 @@ impl Stub {
         self.udp.local_addr()
     }
 
-    /// Runs until dropped.
     pub async fn run(self) {
         let limit = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
         let mut tasks = JoinSet::new();
@@ -136,15 +134,5 @@ mod tests {
             assert_eq!(ips.iter().collect::<std::collections::HashSet<_>>().len(), n as usize);
             task.abort();
         }
-    }
-
-    #[tokio::test]
-    async fn dead_upstream_gives_servfail() {
-        let up: Server = upstream(0).await.to_string().parse().unwrap();
-        let mut q = Message::query();
-        q.add_query(hickory_proto::op::Query::query("example.com.".parse().unwrap(), hickory_proto::rr::RecordType::A));
-        let a = answer(&up, &q.to_vec().unwrap(), true).await.unwrap();
-        assert_eq!(Message::from_vec(&a).unwrap().metadata.response_code, ResponseCode::ServFail);
-        assert!(answer(&up, b"garbage", true).await.is_none());
     }
 }

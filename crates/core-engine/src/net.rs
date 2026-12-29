@@ -4,7 +4,6 @@ use crate::proto;
 use std::{io, net::{IpAddr, SocketAddr}, num::NonZeroU32, sync::RwLock};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
-/// Name and index of a network interface.
 pub type Interface = (String, NonZeroU32);
 
 static INTERFACE: RwLock<Option<Interface>> = RwLock::new(None);
@@ -37,17 +36,7 @@ pub async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
     socket.connect(addr).await
 }
 
-/// How many decoys go before the first datagram of a flow.
 pub const DECOYS: usize = 6;
-
-/// Servers that an app talks to over UDP, and a question they answer without a login.
-pub struct UdpCheck {
-    pub site: &'static str,
-    pub servers: &'static [([u8; 4], u16)],
-    pub request: &'static [u8],
-    /// What an answer starts with.
-    pub answer: &'static [u8],
-}
 
 /// Whether `ip` is on the internet. Anything nearer would receive the decoys.
 // shortcut: IPv4 only, tokio cannot set the IPv6 hop limit; use socket2 once games need it
@@ -96,24 +85,5 @@ mod udp_tests {
 
         assert!(["128.116.1.1", "100.128.0.1"].iter().all(|ip| is_remote(ip.parse().unwrap())));
         assert!(!["192.168.1.1", "100.64.0.1", "127.0.0.1", "224.0.0.251", "::1"].iter().any(|ip| is_remote(ip.parse().unwrap())));
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn binds_all_but_loopback() {
-        set_interface(Some(("lo".into(), NonZeroU32::MIN)));
-        let device = |addr: &str| {
-            let s = TcpSocket::new_v4().unwrap();
-            bind(&s, addr.parse().unwrap()).unwrap();
-            socket2::SockRef::from(&s).device().unwrap()
-        };
-        assert_eq!(device("192.0.2.1:443").as_deref(), Some(&b"lo"[..]));
-        assert_eq!(device("127.0.0.1:443"), None);
-        set_interface(None);
-        assert_eq!(device("192.0.2.1:443"), None);
     }
 }

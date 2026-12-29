@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 fastrand = "2"
+quietbox-common = { git = "https://github.com/quietbox-dpi/quietbox-common" }
 serde.workspace = true
 socket2.workspace = true
 tokio.workspace = true
+toml = "1.2"

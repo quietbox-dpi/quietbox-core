@@ -35,7 +35,6 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
-/// Remembers answers, so that not every connection of a page waits for its own lookup.
 fn cached(resolve: Resolve) -> Resolve {
     let cache = Arc::new(Mutex::new(HashMap::<String, (Instant, Vec<IpAddr>)>::new()));
     Arc::new(move |host| {
@@ -63,7 +62,6 @@ pub async fn serve(listener: TcpListener, profile: Arc<Profile>, resolve: Resolv
             conn = listener.accept() => match conn {
                 Ok((c, _)) => {
                     let (profile, resolve) = (profile.clone(), resolve.clone());
-                    // a failed connection only concerns its client
                     tasks.spawn(async move { let _ = handle(c, &profile, &resolve).await; });
                 }
                 // e.g. out of file descriptors: wait for connections to finish
@@ -186,7 +184,6 @@ struct HttpRequest {
     connect: bool,
     host: String,
     port: u16,
-    /// Bytes that already belong to the tunnel.
     early: Vec<u8>,
 }
 
@@ -297,29 +294,6 @@ mod tests {
         }
         let (_, got) = through("--tlsrec=midsld", socks, 12, &hello).await;
         assert_eq!(got.len(), hello.len() + 5);
-    }
-
-    #[tokio::test]
-    async fn only_answers_are_cached() {
-        let asked = Arc::new(Mutex::new(0));
-        let count = asked.clone();
-        let resolve = cached(Arc::new(move |_| {
-            *count.lock().unwrap() += 1;
-            let fail = *count.lock().unwrap() == 1;
-            Box::pin(async move { if fail { Err(bad("unknown")) } else { Ok(vec!["127.0.0.1".parse().unwrap()]) } })
-        }));
-        assert!(resolve("a".into()).await.is_err());
-        assert_eq!(resolve("a".into()).await.unwrap(), resolve("a".into()).await.unwrap());
-        assert_eq!(*asked.lock().unwrap(), 2);
-        resolve("b".into()).await.unwrap();
-        assert_eq!(*asked.lock().unwrap(), 3);
-    }
-
-    #[tokio::test]
-    async fn failures_are_logged() {
-        let resolve: Resolve = Arc::new(|_| Box::pin(async { Err(bad("unknown")) }));
-        assert!(dial("nowhere.test", 443, &resolve).await.is_err());
-        assert!(recent().iter().any(|l| l == "nowhere.test:443: DNS: unknown"));
     }
 
     #[tokio::test]

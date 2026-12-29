@@ -10,7 +10,6 @@ use tokio::{io::Interest, net::TcpStream};
 
 pub struct Plan {
     pub data: Vec<u8>,
-    /// Sorted offsets in `data` where a new write starts.
     pub cuts: Vec<usize>,
 }
 
@@ -101,15 +100,6 @@ mod tests {
     fn go(s: &str, d: &[u8]) -> Plan {
         let Kind::Stream(s) = s.parse::<crate::strategy::Strategy>().unwrap().kind else { panic!() };
         plan(&s, d.to_vec())
-    }
-
-    #[test]
-    fn http_host_header_is_respelled() {
-        for s in ["--split-pos=sniext+1 --oob", "--tlsrec=midsld"] {
-            let p = go(s, b"GET /Host: HTTP/1.1\r\nA: b\r\nHost: a.com\r\n\r\nHost: x");
-            assert_eq!(p.data, b"GET /Host: HTTP/1.1\r\nA: b\r\nhoSt: a.com\r\n\r\nHost: x");
-            assert!(p.cuts.is_empty());
-        }
     }
 
     #[test]

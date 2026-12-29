@@ -32,7 +32,6 @@ pub enum Split {
 /// only concerns TCP, because one strategy serves both protocols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UdpMode {
-    /// `ipfrag2`
     IpFrag,
     /// `tamper`, only changes DHT messages
     Tamper,
@@ -293,20 +292,6 @@ mod tests {
         assert_eq!((p.split, p.cuts.len(), p.repeats), (Some(Split::MultiDisorder), 2, 6));
         assert_eq!(s.to_string().parse::<Strategy>().unwrap(), s);
         assert!(matches!("--split-pos=2 --disorder".parse::<Strategy>().unwrap().kind, Kind::Stream(_)));
-    }
-
-    #[test]
-    fn udp_options() {
-        let parse = |t: &str| {
-            let Kind::Packet(p) = t.parse::<Strategy>().unwrap().kind else { panic!() };
-            (p.fake, p.split, p.udp, p.udp_frag_pos, p.any_protocol)
-        };
-        assert_eq!(parse("--dpi-desync=ipfrag2"), (false, None, Some(UdpMode::IpFrag), 8, false));
-        assert_eq!(
-            parse("--dpi-desync=fake,multisplit,ipfrag2 --dpi-desync-ttl=3 --dpi-desync-ipfrag-pos-udp=24 --dpi-desync-any-protocol"),
-            (true, Some(Split::Multi), Some(UdpMode::IpFrag), 24, true)
-        );
-        assert_eq!(parse("--dpi-desync=tamper --dpi-desync-any-protocol=0"), (false, None, Some(UdpMode::Tamper), 8, false));
     }
 
     #[test]

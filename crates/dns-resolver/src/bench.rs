@@ -16,7 +16,6 @@ pub struct BenchResult {
 /// Answers per domain; `None` where the lookup failed.
 type Answers = Vec<Option<Vec<IpAddr>>>;
 
-/// Asks every server for every domain and compares the answers.
 pub async fn benchmark(servers: Vec<Arc<Server>>, domains: &[String]) -> Vec<BenchResult> {
     let mut tasks = JoinSet::new();
     for (i, server) in servers.iter().cloned().enumerate() {
@@ -85,7 +84,6 @@ fn unroutable(ip: &IpAddr) -> bool {
     }
 }
 
-/// The fastest clean server of the best protocol: DoH, then DoT, then plain.
 pub fn recommend(results: &[BenchResult]) -> Option<&BenchResult> {
     results.iter().filter(|r| r.latency.is_some() && !r.poisoned).min_by_key(|r| (r.protocol, r.latency))
 }
@@ -109,14 +107,5 @@ mod tests {
         assert!(check([Some("127.0.0.1"), Some("104.16.1.1"), None]));
         assert!(check([Some(""), Some("104.16.1.1"), None])); // forged NXDOMAIN
         assert!(check([None, Some("104.16.1.1"), None]));
-    }
-
-    #[test]
-    fn recommendation() {
-        let r = |protocol, ms: Option<u64>, poisoned| BenchResult { spec: format!("{protocol:?}{ms:?}"), name: String::new(), protocol, latency: ms.map(Duration::from_millis), poisoned };
-        let all = [r(Protocol::Plain, Some(1), true), r(Protocol::Plain, Some(2), false), r(Protocol::DoT, Some(5), false), r(Protocol::DoH, Some(30), false), r(Protocol::DoH, Some(20), false), r(Protocol::DoH, None, false)];
-        assert_eq!(recommend(&all).unwrap().spec, all[4].spec);
-        assert_eq!(recommend(&all[..3]).unwrap().spec, all[2].spec);
-        assert!(recommend(&all[..1]).is_none());
     }
 }

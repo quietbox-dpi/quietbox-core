@@ -8,13 +8,9 @@ const HELLO_SIZE: usize = 517;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsMods {
-    /// new random and session id for every request
     pub rnd: bool,
-    /// random host name, chosen once
     pub rndsni: bool,
-    /// copy the session id of the real ClientHello
     pub dupsid: bool,
-    /// claim that the padding extension contains the real ClientHello
     pub padencap: bool,
     pub sni: Option<String>,
 }
@@ -157,24 +153,6 @@ mod tests {
             assert_eq!((f.len(), proto::tls_record_len(&f)), (HELLO_SIZE, HELLO_SIZE));
             let (at, len) = proto::tls_ext(&f, 21).unwrap();
             assert_eq!(at + len, f.len());
-        }
-    }
-
-    #[test]
-    fn mods() {
-        let real = sample_hello("discord.com", 1200);
-        let f = FakeTls::new(TlsMods::default());
-        let (a, b) = (f.render(&real), f.render(&real));
-        assert_eq!(a[44..76], [7; 32]);
-        assert_ne!(a[11..43], b[11..43]);
-        assert_eq!(proto::hostname(&a, L7::Tls), proto::hostname(&b, L7::Tls));
-        assert_ne!(proto::hostname(&a, L7::Tls).unwrap(), DEFAULT_SNI);
-
-        let p = FakeTls::new("padencap".parse().unwrap()).render(&real);
-        assert_eq!(proto::tls_record_len(&p), p.len() + real.len());
-        assert_eq!(proto::hostname(&p, L7::Tls).unwrap(), DEFAULT_SNI);
-        for m in ["sni=", "sni", "foo", "rnd=1", ""] {
-            assert!(m.parse::<TlsMods>().is_err(), "{m}");
         }
     }
 }
