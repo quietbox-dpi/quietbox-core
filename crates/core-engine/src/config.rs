@@ -222,7 +222,7 @@ mod tests {
         c.add_probe("mine.example".into());
         c.sync_sites();
         let find = |d: &str| c.categories.iter().flat_map(|c| &c.probes).filter(|p| p.domain == d).map(|p| p.enabled).collect::<Vec<_>>();
-        assert_eq!((find("discord.com"), find("rentry.co")), (vec![true], vec![true]));
+        assert_eq!((find("discord.com"), find("gofile.io")), (vec![true], vec![true]));
         assert_eq!((find("retired.example"), find("mine.example")), (vec![], vec![true]));
         // what the user chose stays
         assert_eq!((find("roblox.com"), find("pastebin.com")), (vec![false], vec![true]));
