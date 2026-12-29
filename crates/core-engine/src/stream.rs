@@ -16,6 +16,10 @@ pub struct Plan {
 
 pub fn plan(s: &StreamStrategy, mut data: Vec<u8>) -> Plan {
     let l7 = proto::detect(&data);
+    // Some DPI boxes reassemble HTTP, which defeats every cut, but only know the usual spellings of the header.
+    if l7 == L7::Http && let Some(at) = data.windows(6).position(|w| w.eq_ignore_ascii_case(b"\nhost:")) {
+        data[at + 1..at + 5].copy_from_slice(b"hoSt");
+    }
     let mut cuts = proto::resolve_all(&s.cuts, &data, l7);
     let record = proto::tls_record_len(&data);
     if l7 == L7::Tls && record <= data.len() {
@@ -97,6 +101,15 @@ mod tests {
     fn go(s: &str, d: &[u8]) -> Plan {
         let Kind::Stream(s) = s.parse::<crate::strategy::Strategy>().unwrap().kind else { panic!() };
         plan(&s, d.to_vec())
+    }
+
+    #[test]
+    fn http_host_header_is_respelled() {
+        for s in ["--split-pos=sniext+1 --oob", "--tlsrec=midsld"] {
+            let p = go(s, b"GET /Host: HTTP/1.1\r\nA: b\r\nHost: a.com\r\n\r\nHost: x");
+            assert_eq!(p.data, b"GET /Host: HTTP/1.1\r\nA: b\r\nhoSt: a.com\r\n\r\nHost: x");
+            assert!(p.cuts.is_empty());
+        }
     }
 
     #[test]

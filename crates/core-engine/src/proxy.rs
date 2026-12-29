@@ -330,6 +330,6 @@ mod tests {
         assert_eq!(got, b"hello");
         let get = |p: u16| format!("GET http://discord.com:{p}/a?b HTTP/1.1\r\nHost: discord.com\r\nProxy-Connection: keep-alive\r\n\r\n").into_bytes();
         let (_, got) = through("--split-pos=method+2,midsld", get, 0, b"").await;
-        assert_eq!(String::from_utf8(got).unwrap(), "GET /a?b HTTP/1.1\r\nHost: discord.com\r\nConnection: close\r\n\r\n");
+        assert_eq!(String::from_utf8(got).unwrap(), "GET /a?b HTTP/1.1\r\nhoSt: discord.com\r\nConnection: close\r\n\r\n");
     }
 }
