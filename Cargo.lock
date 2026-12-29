@@ -713,7 +713,7 @@ dependencies = [
 [[package]]
 name = "quietbox-common"
 version = "0.1.0"
-source = "git+https://github.com/quietbox-dpi/quietbox-common#eedd367306f9c514a6df2dbc17b806982d95d3e9"
+source = "git+https://github.com/quietbox-dpi/quietbox-common#d51f6263f1bd2a1dc5acadfd9e287b362e95a275"
 
 [[package]]
 name = "quote"

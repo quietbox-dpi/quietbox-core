@@ -20,7 +20,9 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream, rustls::{self, pki_types::ServerName}};
 
 const TIMEOUT: Duration = Duration::from_secs(4);
-const MAX_IDLE: usize = 8;
+const MAX_IDLE: usize = 16;
+/// How long IPv4 addresses wait for the IPv6 ones (RFC 8305).
+const IPV6_DELAY: Duration = Duration::from_millis(50);
 
 /// Addressed by IP so neither a bootstrap lookup nor a server name can be blocked.
 pub const PRESETS: [(&str, &str); 4] =
@@ -195,7 +197,15 @@ impl Server {
 
     /// IPv4 addresses first. A name without addresses is a `NotFound` error.
     pub async fn lookup(&self, host: &str) -> io::Result<Vec<IpAddr>> {
-        let (v4, v6) = tokio::join!(self.query(host, RecordType::A), self.query(host, RecordType::AAAA));
+        let (mut a, mut aaaa) = (Box::pin(self.query(host, RecordType::A)), Box::pin(self.query(host, RecordType::AAAA)));
+        let (v4, v6) = tokio::select! {
+            v4 = &mut a => {
+                let usable = v4.as_ref().is_ok_and(|ips| !ips.is_empty());
+                let v6 = if usable { timeout(IPV6_DELAY, aaaa).await.unwrap_or(Ok(vec![])) } else { aaaa.await };
+                (v4, v6)
+            }
+            v6 = &mut aaaa => (a.await, v6),
+        };
         let ips = match (v4, v6) {
             (Err(e), Err(_)) => return Err(e),
             (a, b) => [a.unwrap_or_default(), b.unwrap_or_default()].concat(),

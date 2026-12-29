@@ -96,8 +96,7 @@ pub fn resolve_all(list: &[Pos], data: &[u8], l7: L7) -> Vec<usize> {
 
 pub fn detect(data: &[u8]) -> L7 {
     const METHODS: [&str; 9] = ["GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH", "CONNECT", "TRACE"];
-    let word = data.split(|&c| c == b' ').next().unwrap_or_default();
-    if word.len() < data.len() && METHODS.iter().any(|m| m.as_bytes() == word) {
+    if METHODS.iter().any(|m| data.strip_prefix(m.as_bytes()).is_some_and(|rest| rest.starts_with(b" "))) {
         L7::Http
     } else if is_client_hello(data) {
         L7::Tls

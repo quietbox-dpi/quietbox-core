@@ -367,7 +367,8 @@ fn fix_ip_checksum(p: &mut [u8]) {
 }
 
 fn sum_words(d: &[u8]) -> u64 {
-    d.chunks(2).map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u64).sum()
+    let (words, odd) = d.as_chunks();
+    words.iter().map(|&w| u16::from_be_bytes(w) as u64).sum::<u64>() + odd.first().map_or(0, |&b| (b as u64) << 8)
 }
 
 fn fold(mut s: u64) -> u16 {

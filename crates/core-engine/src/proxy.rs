@@ -12,6 +12,8 @@ use tokio::{
 pub type Resolve = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send>> + Send + Sync>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+/// After this the next address of a host is tried as well.
+const HEAD_START: Duration = Duration::from_millis(250);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Answers come without their TTL, so this is as short as the TTLs CDNs use.
 const DNS_CACHE: Duration = Duration::from_secs(60);
@@ -141,14 +143,22 @@ async fn try_dial(host: &str, port: u16, resolve: &Resolve) -> io::Result<TcpStr
         Err(_) => resolve(host.to_string()).await.map_err(|e| io::Error::new(e.kind(), format!("DNS: {e}")))?,
     };
     let mut last = io::Error::new(io::ErrorKind::NotFound, "host has no address");
-    for ip in ips {
-        match timeout(CONNECT_TIMEOUT, net::connect(SocketAddr::new(ip, port))).await {
-            Ok(Ok(s)) => return s.set_nodelay(true).map(|_| s),
-            Ok(Err(e)) => last = e,
-            Err(e) => last = e.into(),
+    let (mut ips, mut attempts) = (ips.into_iter(), JoinSet::new());
+    loop {
+        let wait = match ips.next() {
+            Some(ip) => {
+                attempts.spawn(async move { timeout(CONNECT_TIMEOUT, net::connect(SocketAddr::new(ip, port))).await? });
+                HEAD_START
+            }
+            None if attempts.is_empty() => return Err(last),
+            None => CONNECT_TIMEOUT,
+        };
+        match timeout(wait, attempts.join_next()).await {
+            Ok(Some(Ok(Ok(s)))) => return s.set_nodelay(true).map(|_| s),
+            Ok(Some(Ok(Err(e)))) => last = e,
+            _ => {}
         }
     }
-    Err(last)
 }
 
 /// RFC 1928, CONNECT without authentication. The version byte was already read.

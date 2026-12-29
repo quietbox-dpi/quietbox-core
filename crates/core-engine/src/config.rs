@@ -65,6 +65,8 @@ pub struct Config {
     /// TTL of the decoys before UDP traffic, as found by the setup.
     pub udp_ttl: u8,
     pub accent: String,
+    /// `system`, `dark` or `light`.
+    pub theme: String,
     pub active: String,
     pub categories: Vec<Category>,
     pub profiles: Vec<Profile>,
@@ -79,6 +81,7 @@ impl Default for Config {
             health_site: String::new(),
             udp_ttl: 5,
             accent: "#9BD48A".into(),
+            theme: "dark".into(),
             active: String::new(),
             categories: default_categories(),
             profiles: vec![],
@@ -159,6 +162,10 @@ impl Config {
         }
     }
 
+    pub fn disable_probes(&mut self, domains: &[String]) {
+        self.categories.iter_mut().flat_map(|c| &mut c.probes).filter(|p| domains.contains(&p.domain)).for_each(|p| p.enabled = false);
+    }
+
     /// Adds the profile, or replaces the one of that name, and makes it the active one.
     pub fn activate(&mut self, profile: Profile) {
         self.active = profile.name.clone();
@@ -207,7 +214,7 @@ mod tests {
     #[test]
     fn new_sites_reach_old_configurations() {
         let mut c = Config::default();
-        c.toggle_probe("roblox.com");
+        c.disable_probes(&["roblox.com".into()]);
         c.categories[0].probes.retain(|p| p.domain != "discord.com");
         c.categories.remove(1);
         c.add_probe("pastebin.com".into());

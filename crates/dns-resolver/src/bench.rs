@@ -1,7 +1,7 @@
-use crate::{Protocol, Server};
+use crate::{MAX_IDLE, Protocol, Server};
 use hickory_proto::rr::RecordType;
 use std::{collections::{HashMap, HashSet}, net::IpAddr, sync::Arc, time::{Duration, Instant}};
-use tokio::task::JoinSet;
+use tokio::{sync::Semaphore, task::JoinSet};
 
 #[derive(Clone, Debug)]
 pub struct BenchResult {
@@ -21,20 +21,32 @@ pub async fn benchmark(servers: Vec<Arc<Server>>, domains: &[String]) -> Vec<Ben
     for (i, server) in servers.iter().cloned().enumerate() {
         let domains = domains.to_vec();
         tasks.spawn(async move {
-            // connection setup is not part of the latency
-            let _ = server.query("example.com", RecordType::A).await;
-            let (mut times, mut answers) = (vec![], vec![]);
-            for d in &domains {
-                let mut answer = None;
-                for _ in 0..2 {
-                    let t = Instant::now();
-                    if let Ok(ips) = server.query(d, RecordType::A).await {
-                        times.push(t.elapsed());
-                        answer = Some(ips);
-                    }
-                }
-                answers.push(answer);
+            let hello = || server.query("example.com", RecordType::A);
+            if let (Err(_), Err(_)) = tokio::join!(hello(), hello()) {
+                return (i, None, vec![None; domains.len()]); // unreachable: do not wait for every domain
             }
+            let limit = Arc::new(Semaphore::new(MAX_IDLE));
+            let mut queries = JoinSet::new();
+            for (n, d) in domains.iter().cloned().enumerate() {
+                let (server, limit) = (server.clone(), limit.clone());
+                queries.spawn(async move {
+                    let _permit = limit.acquire().await;
+                    let (mut answer, mut time) = (None, None);
+                    // the first one may have to open a connection, which is not part of the latency
+                    for _ in 0..2 {
+                        let t = Instant::now();
+                        if let Ok(ips) = server.query(&d, RecordType::A).await {
+                            time = Some(t.elapsed());
+                            answer = Some(ips);
+                        }
+                    }
+                    (n, answer, time)
+                });
+            }
+            let mut results = queries.join_all().await;
+            results.sort_by_key(|r| r.0);
+            let mut times: Vec<_> = results.iter().filter_map(|r| r.2).collect();
+            let answers = results.into_iter().map(|r| r.1).collect();
             times.sort();
             (i, times.get(times.len() / 2).copied(), answers)
         });
@@ -65,13 +77,15 @@ fn poisoned(answers: &Answers, trusted: &[HashSet<IpAddr>]) -> bool {
     for ip in answers.iter().flatten().flat_map(|a| a.iter().collect::<HashSet<_>>()) {
         *uses.entry(*ip).or_default() += 1;
     }
-    answers.iter().zip(trusted).any(|(answer, trusted)| match answer {
+    let forged = answers.iter().zip(trusted).filter(|(answer, trusted)| match answer {
         // blocked lookups while the domain exists
         None => !trusted.is_empty(),
         Some(ips) if ips.is_empty() => !trusted.is_empty(),
         // a sinkhole: unroutable, or shared by unrelated domains
         Some(ips) => ips.iter().any(|ip| !trusted.contains(ip) && (unroutable(ip) || uses[ip] > 1)),
-    })
+    });
+    // censorship hits nearly all of these sites; a lost packet or two that share a CDN address do not count
+    forged.count() * 10 > answers.len()
 }
 
 fn unroutable(ip: &IpAddr) -> bool {
@@ -107,5 +121,7 @@ mod tests {
         assert!(check([Some("127.0.0.1"), Some("104.16.1.1"), None]));
         assert!(check([Some(""), Some("104.16.1.1"), None])); // forged NXDOMAIN
         assert!(check([None, Some("104.16.1.1"), None]));
+        let one_lost: Answers = (0..20).map(|i| (i > 0).then(|| ips("104.16.1.1"))).collect();
+        assert!(!poisoned(&one_lost, &vec![ips("104.16.1.1").into_iter().collect(); 20]));
     }
 }

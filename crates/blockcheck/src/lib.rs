@@ -8,12 +8,13 @@ pub use udp::find_udp_ttl;
 
 use core_engine::{config::Profile, proxy::{self, Resolve}, sites, strategy::Strategy};
 use dns_resolver::Server;
-use std::{future::Future, io, net::{IpAddr, SocketAddr}, sync::{Arc, LazyLock}, time::Duration};
+use std::{collections::VecDeque, future::Future, io, net::{IpAddr, SocketAddr}, sync::{Arc, LazyLock}, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Semaphore,
     task::{AbortHandle, JoinSet},
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, timeout},
 };
 use tokio_rustls::{
     TlsConnector,
@@ -21,10 +22,17 @@ use tokio_rustls::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(4);
+/// The least that a strategy gets to answer, like zapret's.
+const MIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Sockets at a time; iOS allows an app 256 files.
+static SOCKETS: Semaphore = Semaphore::const_new(144);
+/// Blocked sites on which a strategy must open something before it is tried on all.
+// shortcut: a strategy that opens only other sites is missed; raise this if providers treat sites differently
+const SAMPLE: usize = 6;
 /// This many sites may fail once because of the network, not the strategy.
 const HICCUPS: usize = 2;
 /// How long to look for a faster strategy after the first one with which everything works.
-const COMPARE: Duration = Duration::from_secs(120);
+const COMPARE: Duration = Duration::from_secs(30);
 
 /// The ClientHello of browsers, with a post-quantum key that makes it span two packets, and the small one of games and
 /// older apps. A strategy may get only one of them past the DPI. Every connection is a new session, as resuming one
@@ -78,13 +86,17 @@ pub enum Route {
 }
 
 pub trait Runner: Send {
+    /// How many of the latest strategies stay active at the same time.
+    const LANES: usize = 1;
     fn start(&mut self, s: &Strategy) -> impl Future<Output = io::Result<Route>> + Send;
 }
 
 #[derive(Default)]
-pub struct ProxyRunner(Option<AbortHandle>);
+pub struct ProxyRunner(VecDeque<AbortHandle>);
 
 impl Runner for ProxyRunner {
+    const LANES: usize = 4;
+
     async fn start(&mut self, s: &Strategy) -> io::Result<Route> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let route = Route::Socks(listener.local_addr()?);
@@ -92,8 +104,9 @@ impl Runner for ProxyRunner {
         // probes connect by address
         let resolve: Resolve = Arc::new(|_| Box::pin(async { Err(io::ErrorKind::Unsupported.into()) }));
         let task = tokio::spawn(proxy::serve(listener, Arc::new(profile), resolve));
-        if let Some(old) = self.0.replace(task.abort_handle()) {
-            old.abort();
+        self.0.push_back(task.abort_handle());
+        if self.0.len() > Self::LANES {
+            self.0.pop_front().inspect(AbortHandle::abort);
         }
         Ok(route)
     }
@@ -101,9 +114,7 @@ impl Runner for ProxyRunner {
 
 impl Drop for ProxyRunner {
     fn drop(&mut self) {
-        if let Some(h) = &self.0 {
-            h.abort();
-        }
+        self.0.iter().for_each(AbortHandle::abort);
     }
 }
 
@@ -128,6 +139,8 @@ pub struct Summary {
     pub opened: Vec<String>,
     /// Blocked by DNS or address, which no strategy solves.
     pub unfixable: usize,
+    /// Those of them whose own address is blocked. Empty if nothing could be reached, which is a network problem.
+    pub ip_blocked: Vec<String>,
 }
 
 impl Report {
@@ -135,12 +148,16 @@ impl Report {
     pub fn summary(&self, sites: &[String]) -> Summary {
         let opened = self.winner.as_ref().map_or(&[][..], |w| &w.1);
         let rank = |s: &Status| if s.is_dpi() { 2 } else { (*s != Status::Ok) as u8 };
-        let mut summary = Summary { sites: vec![], blocked: 0, opened: vec![], unfixable: 0 };
+        let mut summary = Summary { sites: vec![], blocked: 0, opened: vec![], unfixable: 0, ip_blocked: vec![] };
+        let online = self.baseline.iter().any(|b| b.1 == Status::Ok || b.1.is_dpi());
         for site in sites {
             let hosts = || sites::hosts_of(site).filter_map(|h| self.baseline.iter().find(|b| b.0 == h));
             let Some(before) = hosts().map(|b| b.1).max_by_key(rank) else { continue };
             let after = hosts().map(|b| if opened.contains(&b.0) { Status::Ok } else { b.1 }).max_by_key(rank).unwrap_or(before);
             summary.blocked += before.is_dpi() as usize;
+            if online && self.baseline.contains(&(site.clone(), Status::ConnectFailed)) {
+                summary.ip_blocked.push(site.clone());
+            }
             summary.unfixable += (after != Status::Ok && !after.is_dpi()) as usize;
             if before.is_dpi() && after == Status::Ok {
                 summary.opened.push(site.clone());
@@ -159,39 +176,40 @@ fn beats(new: (usize, Duration), best: (usize, Duration)) -> bool {
 
 type Target = (String, Vec<IpAddr>);
 
-/// The hosts that work, and how long their connections took in total. With `deadline`, stops there or at the first failure.
-async fn test_all(targets: &[Target], blocked: &[String], route: Route, deadline: Option<Instant>, on_event: &mut impl FnMut(Event)) -> (Vec<String>, Duration) {
+/// Result for each host, and how long the connections of the working ones took in total. Ends early once `hopeless`
+/// says so after a failure.
+async fn test_all(targets: &[Target], route: Route, limit: Duration, mut hopeless: impl FnMut() -> bool) -> (Vec<(String, Status)>, Duration) {
     let mut tasks = JoinSet::new();
     for (host, ips) in targets.iter().cloned() {
         tasks.spawn(async move {
-            let (status, time) = check(&host, &ips, route).await;
-            (host, status, time)
+            let result = check(&host, &ips, route, limit).await;
+            (host, result)
         });
     }
-    let (mut working, mut total) = (vec![], Duration::ZERO);
-    let end = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
-    while let Ok(Some(Ok((host, status, time)))) = timeout_at(end, tasks.join_next()).await {
-        if blocked.contains(&host) {
-            on_event(Event::Probe(host.clone(), status));
-        }
-        if status == Status::Ok {
-            working.push(host);
-            total += time;
-        } else if deadline.is_some() {
+    let (mut results, mut total) = (vec![], Duration::ZERO);
+    while let Some(Ok((host, result))) = tasks.join_next().await {
+        let stop = result.is_err() && hopeless();
+        total += result.unwrap_or_default();
+        results.push((host, result.err().unwrap_or(Status::Ok)));
+        if stop {
             break;
         }
     }
-    (working, total)
+    (results, total)
+}
+
+fn works(results: &[(String, Status)], host: &str) -> bool {
+    results.iter().any(|r| r.0 == host && r.1 == Status::Ok)
 }
 
 /// Probes every domain, then tries `candidates` and picks the fastest of those with which most domains work. The ones that
 /// work anyway count too: the strategy will be used for them as well, and may break them.
 /// `resolver` should be an encrypted server that passed the DNS benchmark.
-pub async fn scan(
+pub async fn scan<R: Runner>(
     domains: &[String],
     resolver: Arc<Server>,
     candidates: &[Strategy],
-    runner: &mut impl Runner,
+    runner: &mut R,
     mut on_event: impl FnMut(Event),
 ) -> io::Result<Report> {
     let mut tasks = JoinSet::new();
@@ -202,96 +220,130 @@ pub async fn scan(
             if ips.is_err() {
                 ips = resolver.lookup(&d).await;
             }
-            let Ok(ips) = ips else { return (i, d, vec![], Status::DnsFailed) };
-            let mut status = check(&d, &ips, Route::Direct).await.0;
-            if status != Status::Ok {
-                status = check(&d, &ips, Route::Direct).await.0; // not a one-off failure
+            let Ok(ips) = ips else { return (i, d, vec![], Err(Status::DnsFailed)) };
+            let mut result = check(&d, &ips, Route::Direct, TIMEOUT).await;
+            if result.is_err() {
+                result = check(&d, &ips, Route::Direct, TIMEOUT).await; // not a one-off failure
             }
-            (i, d, ips, status)
+            (i, d, ips, result)
         });
     }
     let mut all = vec![];
-    while let Some(Ok(r)) = tasks.join_next().await {
-        on_event(Event::Baseline(r.1.clone(), r.3));
-        all.push(r);
+    let mut slowest = None;
+    while let Some(Ok((i, d, ips, result))) = tasks.join_next().await {
+        slowest = slowest.max(result.ok());
+        let status = result.err().unwrap_or(Status::Ok);
+        on_event(Event::Baseline(d.clone(), status));
+        all.push((i, d, ips, status));
     }
+    let limit = slowest.map_or(TIMEOUT, |t| (t * 4).clamp(MIN_TIMEOUT, TIMEOUT));
     all.sort_by_key(|r| r.0);
     let baseline = all.iter().map(|r| (r.1.clone(), r.3)).collect();
     let blocked: Vec<String> = all.iter().filter(|r| r.3.is_dpi()).map(|r| r.1.clone()).collect();
     let tested: Vec<Target> = all.into_iter().filter(|r| r.3.is_dpi() || r.3 == Status::Ok).map(|r| (r.1, r.2)).collect();
 
+    let hidden: Vec<&Target> = tested.iter().filter(|t| blocked.contains(&t.0)).collect();
+    let sample: Vec<Target> = hidden.iter().step_by(hidden.len().div_ceil(SAMPLE).max(1)).map(|t| (*t).clone()).collect();
+
     let mut winner: Option<(Strategy, Vec<String>)> = None;
     // what works without a strategy
     let mut best = (tested.len() - blocked.len(), Duration::ZERO);
-    // when everything first worked, and how long testing the best one took
-    let mut complete: Option<(Instant, Duration)> = None;
-    for (index, s) in candidates.iter().enumerate() {
-        if blocked.is_empty() || complete.is_some_and(|c| c.0.elapsed() > COMPARE) {
-            break;
-        }
-        if complete.is_some() && candidates::is_risky(s) {
-            continue;
-        }
-        on_event(Event::Trying { index, total: candidates.len(), strategy: s.to_string() });
-        let route = match runner.start(s).await {
-            Ok(r) => r,
-            Err(_) if complete.is_some() => break, // keep what was found
-            Err(e) => return Err(e),
-        };
-        let started = Instant::now();
-        // one that takes far longer than the best is not faster
-        let deadline = complete.map(|c| started + c.1 * 2);
-        let (first, time) = test_all(&tested, &blocked, route, deadline, &mut on_event).await;
-        let took = started.elapsed();
-        let promising = match complete {
-            Some(_) => beats((first.len(), time), best),
-            None => first.len() + HICCUPS >= best.0 && first.iter().any(|h| blocked.contains(h)),
-        };
-        if !promising {
-            continue;
-        }
-        // DPI boxes miss a connection now and then, and networks lose one: two results out of three count
-        let (second, _) = test_all(&tested, &blocked, route, None, &mut on_event).await;
-        let unsure: Vec<Target> = tested.iter().filter(|t| first.contains(&t.0) != second.contains(&t.0)).cloned().collect();
-        let (third, _) = test_all(&unsure, &blocked, route, None, &mut on_event).await;
-        let works = |h: &String| third.contains(h) || (first.contains(h) && second.contains(h));
-        let new = (tested.iter().filter(|t| works(&t.0)).count(), time);
-        if beats(new, best) {
-            if new.0 == tested.len() {
-                complete = Some((complete.map_or_else(Instant::now, |c| c.0), took));
+    // when everything first worked
+    let mut complete: Option<Instant> = None;
+    'search: for (chunk, group) in candidates.chunks(R::LANES).enumerate() {
+        let mut lanes = vec![];
+        for (i, s) in group.iter().enumerate() {
+            if blocked.is_empty() || complete.is_some_and(|c| c.elapsed() > COMPARE) {
+                break 'search;
             }
-            best = new;
-            winner = Some((s.clone(), blocked.iter().filter(|h| works(h)).cloned().collect()));
+            if complete.is_some() && candidates::is_risky(s) {
+                continue;
+            }
+            on_event(Event::Trying { index: chunk * R::LANES + i, total: candidates.len(), strategy: s.to_string() });
+            match runner.start(s).await {
+                Ok(route) => lanes.push((s, route)),
+                Err(_) if complete.is_some() => break 'search, // keep what was found
+                Err(e) => return Err(e),
+            }
+        }
+        if complete.is_none() {
+            let mut screens = JoinSet::new();
+            for (lane, (_, route)) in lanes.iter().enumerate() {
+                let (sample, route) = (sample.clone(), *route);
+                screens.spawn(async move { opens_any(sample, route, limit).await.then_some(lane) });
+            }
+            let passed = screens.join_all().await;
+            let mut lane = 0..;
+            lanes.retain(|_| passed.contains(&lane.next()));
+        }
+        for (s, route) in lanes {
+            // give up once it cannot beat the best one
+            let allowed = if complete.is_some() { 0 } else { tested.len() + HICCUPS - best.0 };
+            let mut failed = 0;
+            let (first, time) = test_all(&tested, route, limit, || { failed += 1; failed > allowed }).await;
+            first.iter().filter(|r| blocked.contains(&r.0)).for_each(|r| on_event(Event::Probe(r.0.clone(), r.1)));
+            if failed > allowed || (complete.is_some() && !beats((tested.len(), time), best)) {
+                continue;
+            }
+            // DPI boxes miss a connection now and then, and networks lose one: two results out of three count
+            let (second, _) = test_all(&tested, route, limit, || false).await;
+            let unsure: Vec<Target> = tested.iter().filter(|t| works(&first, &t.0) != works(&second, &t.0)).cloned().collect();
+            let (third, _) = test_all(&unsure, route, limit, || false).await;
+            let open = |h: &str| works(&third, h) || (works(&first, h) && works(&second, h));
+            let new = (tested.iter().filter(|t| open(&t.0)).count(), time);
+            if beats(new, best) {
+                if new.0 == tested.len() {
+                    complete.get_or_insert_with(Instant::now);
+                }
+                best = new;
+                winner = Some((s.clone(), blocked.iter().filter(|h| open(h)).cloned().collect()));
+            }
         }
     }
     Ok(Report { baseline, winner })
 }
 
-async fn check(host: &str, ips: &[IpAddr], route: Route) -> (Status, Duration) {
-    let start = Instant::now();
-    for hello in HELLOS.iter() {
-        let status = probe_with(hello, host, ips, route).await;
-        if status != Status::Ok {
-            return (status, start.elapsed());
+async fn opens_any(sample: Vec<Target>, route: Route, limit: Duration) -> bool {
+    let mut tasks = JoinSet::new();
+    for (host, ips) in sample {
+        tasks.spawn(async move { check(&host, &ips, route, limit).await.is_ok() });
+    }
+    while let Some(r) = tasks.join_next().await {
+        if r.unwrap_or(false) {
+            return true;
         }
     }
-    (Status::Ok, start.elapsed())
+    false
+}
+
+/// Tries both kinds of ClientHello at once. How long the slower one took, or what went wrong with the first to fail.
+async fn check(host: &str, ips: &[IpAddr], route: Route, limit: Duration) -> Result<Duration, Status> {
+    let sockets = if matches!(route, Route::Direct) { 1 } else { 3 };
+    let [large, small] = HELLOS.each_ref().map(|hello| async move {
+        let _permit = SOCKETS.acquire_many(sockets).await;
+        let start = Instant::now();
+        match probe_with(hello, host, ips, route, limit).await {
+            Status::Ok => Ok(start.elapsed()),
+            status => Err(status),
+        }
+    });
+    tokio::try_join!(large, small).map(|(a, b)| a.max(b))
 }
 
 pub async fn probe(host: &str, ips: &[IpAddr], route: Route) -> Status {
-    probe_with(&HELLOS[0], host, ips, route).await
+    probe_with(&HELLOS[0], host, ips, route, TIMEOUT).await
 }
 
-async fn probe_with(hello: &Arc<ClientConfig>, host: &str, ips: &[IpAddr], route: Route) -> Status {
+async fn probe_with(hello: &Arc<ClientConfig>, host: &str, ips: &[IpAddr], route: Route, limit: Duration) -> Status {
     let mut tcp = None;
     for ip in ips.iter().take(3) {
-        if let Ok(Ok(s)) = timeout(TIMEOUT, connect(SocketAddr::new(*ip, 443), route)).await {
+        if let Ok(Ok(s)) = timeout(limit, connect(SocketAddr::new(*ip, 443), route)).await {
             tcp = Some(s);
             break;
         }
     }
     let Some(tcp) = tcp else { return Status::ConnectFailed };
-    match timeout(TIMEOUT, request(hello, host, tcp)).await {
+    match timeout(limit, request(hello, host, tcp)).await {
         Err(_) => Status::Timeout,
         Ok(Ok(())) => Status::Ok,
         Ok(Err(e)) => match e.kind() {
@@ -349,7 +401,9 @@ mod tests {
         let opened = ["discord.com", "cdn.discordapp.com", "roblox.com"].map(String::from).to_vec();
         let report = Report { baseline: baseline.map(|(h, s)| (h.to_string(), s)).to_vec(), winner: Some(("--split-pos=2".parse().unwrap(), opened)) };
         let s = report.summary(&sites);
-        assert_eq!((s.blocked, s.unfixable, s.opened), (2, 1, vec!["discord.com".to_string()]));
+        assert_eq!((s.blocked, s.unfixable, s.opened, s.ip_blocked), (2, 1, vec!["discord.com".to_string()], vec!["saily.com".to_string()]));
         assert_eq!(s.sites.iter().map(|s| s.1).collect::<Vec<_>>(), [Status::Ok, Status::Reset, Status::ConnectFailed]);
+        let offline = Report { baseline: vec![("saily.com".into(), Status::ConnectFailed)], winner: None };
+        assert!(offline.summary(&sites).ip_blocked.is_empty());
     }
 }

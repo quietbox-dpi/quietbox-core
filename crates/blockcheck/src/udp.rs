@@ -27,15 +27,15 @@ pub async fn find_udp_ttl(current: u8, checks: Vec<UdpCheck>) -> (u8, Vec<String
 /// Only low ones: zapret's scripts let the fakes arrive, after which most of Roblox's servers stop answering.
 async fn best<F: Future<Output = Vec<String>>>(current: u8, blocked: impl Fn(u8) -> F) -> (u8, Vec<String>) {
     let mut best = (current, blocked(current).await);
-    for ttl in [5, 3, 4, 6, 7, 8, 9, 10, 2] {
-        if best.1.is_empty() {
-            break;
-        }
-        if ttl != current {
-            let b = blocked(ttl).await;
-            if b.len() < best.1.len() {
-                best = (ttl, b);
-            }
+    if best.1.is_empty() {
+        return best;
+    }
+    // `blocked` starts its probes right away, so these all run at the same time
+    let others: Vec<_> = [5, 3, 4, 6, 7, 8, 9, 10, 2].into_iter().filter(|t| *t != current).map(|t| (t, blocked(t))).collect();
+    for (ttl, b) in others {
+        let b = b.await;
+        if b.len() < best.1.len() {
+            best = (ttl, b);
         }
     }
     best
