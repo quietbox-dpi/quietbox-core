@@ -20,7 +20,7 @@ use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 const TIMEOUT: Duration = Duration::from_secs(4);
 /// A strategy has to work this many times in a row; DPI boxes miss a connection now and then.
 const ATTEMPTS: usize = 2;
-/// How long to look for a faster strategy after the first one that opens everything.
+/// How long to look for a faster strategy after the first one with which everything works.
 const COMPARE: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,14 +101,14 @@ pub enum Event {
     /// Result without any bypass.
     Baseline(String, Status),
     Trying { index: usize, total: usize, strategy: String },
-    /// Result with the current strategy.
+    /// Result with the current strategy, for a blocked domain.
     Probe(String, Status),
 }
 
 #[derive(Debug)]
 pub struct Report {
     pub baseline: Vec<(String, Status)>,
-    /// The strategy that opens the most blocked domains, the fastest one of those, and the domains it opens.
+    /// The strategy with which most domains work, the fastest one of those, and the blocked domains it opens.
     pub winner: Option<(Strategy, Vec<String>)>,
 }
 
@@ -118,13 +118,14 @@ impl Report {
     }
 }
 
-/// Whether a strategy that opens `new.0` domains in `new.1` beats `best`. Smaller differences than a tenth are noise,
+/// Whether a strategy with which `new.0` domains work in `new.1` beats `best`. Smaller differences than a tenth are noise,
 /// and earlier candidates are less intrusive.
 fn beats(new: (usize, Duration), best: (usize, Duration)) -> bool {
     new.0 > best.0 || (new.0 == best.0 && new.1 * 10 < best.1 * 9)
 }
 
-/// Probes every domain, then tries `candidates` on the blocked ones and picks the fastest of those that open the most.
+/// Probes every domain, then tries `candidates` and picks the fastest of those with which most domains work. The ones that
+/// work anyway count too: the strategy will be used for them as well, and may break them.
 /// `resolver` should be an encrypted server that passed the DNS benchmark.
 pub async fn scan(
     domains: &[String],
@@ -152,11 +153,13 @@ pub async fn scan(
     }
     all.sort_by_key(|r| r.0);
     let baseline = all.iter().map(|r| (r.1.clone(), r.3)).collect();
-    let blocked: Vec<(String, Vec<IpAddr>)> = all.into_iter().filter(|r| r.3.is_dpi()).map(|r| (r.1, r.2)).collect();
+    let blocked: Vec<String> = all.iter().filter(|r| r.3.is_dpi()).map(|r| r.1.clone()).collect();
+    let tested: Vec<(String, Vec<IpAddr>)> = all.into_iter().filter(|r| r.3.is_dpi() || r.3 == Status::Ok).map(|r| (r.1, r.2)).collect();
 
     let mut winner: Option<(Strategy, Vec<String>)> = None;
-    let mut best = (0, Duration::ZERO);
-    // when the first strategy opened everything, and how long testing the best one took
+    // what works without a strategy
+    let mut best = (tested.len() - blocked.len(), Duration::ZERO);
+    // when everything first worked, and how long testing the best one took
     let mut complete: Option<(Instant, Duration)> = None;
     for (index, s) in candidates.iter().enumerate() {
         if blocked.is_empty() || complete.is_some_and(|c| c.0.elapsed() > COMPARE) {
@@ -175,7 +178,7 @@ pub async fn scan(
         // one that takes far longer than the best is not faster
         let deadline = started + complete.map_or(Duration::from_secs(3600), |c| c.1 * 2);
         let mut tasks = JoinSet::new();
-        for (d, ips) in blocked.clone() {
+        for (d, ips) in tested.clone() {
             tasks.spawn(async move {
                 let mut fastest = Duration::MAX;
                 for _ in 0..ATTEMPTS {
@@ -189,22 +192,28 @@ pub async fn scan(
                 (d, Status::Ok, fastest)
             });
         }
-        let (mut opened, mut time) = (vec![], Duration::ZERO);
+        let (mut opened, mut works, mut time) = (vec![], 0, Duration::ZERO);
         while let Ok(Some(Ok((d, status, fastest)))) = timeout_at(deadline, tasks.join_next()).await {
-            on_event(Event::Probe(d.clone(), status));
+            let was_blocked = blocked.contains(&d);
+            if was_blocked {
+                on_event(Event::Probe(d.clone(), status));
+            }
             if status == Status::Ok {
-                opened.push(d);
+                works += 1;
                 time += fastest;
+                if was_blocked {
+                    opened.push(d);
+                }
             } else if complete.is_some() {
                 break; // the best one opens this too
             }
         }
-        let new = (opened.len(), time);
+        let new = (works, time);
         if beats(new, best) {
-            if new.0 == blocked.len() {
+            if new.0 == tested.len() {
                 complete = Some((complete.map_or_else(Instant::now, |c| c.0), started.elapsed()));
             }
-            opened.sort_by_key(|d| blocked.iter().position(|b| b.0 == *d));
+            opened.sort_by_key(|d| blocked.iter().position(|b| b == d));
             best = new;
             winner = Some((s.clone(), opened));
         }

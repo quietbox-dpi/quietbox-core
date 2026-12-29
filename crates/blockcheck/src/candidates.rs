@@ -7,9 +7,13 @@ const CUTS: [&str; 15] = [
     "sniext+4", "sld+1", "endhost-1", "1,sniext+1", "2,host+1", "sniext+1,midsld", "host+1,midsld,endhost-1",
 ];
 
-/// Untested servers may reset connections because of these, so they are only worth it if nothing else works.
+/// These break some servers, so they are only worth it if nothing else works.
 pub(crate) fn is_risky(s: &Strategy) -> bool {
-    let Kind::Packet(p) = &s.kind else { return false };
+    let p = match &s.kind {
+        Kind::Packet(p) => p,
+        // Akamai, Azure and IIS keep the urgent byte in the stream, which ruins the ClientHello.
+        Kind::Stream(s) => return s.oob,
+    };
     // Azure resets on md5sig and ts fakes; Windows servers keep the junk of a disorder overlap.
     p.fooling.md5sig || p.fooling.ts || (p.split == Some(Split::MultiDisorder) && p.overlap.is_some())
 }
@@ -21,10 +25,10 @@ fn parse(list: Vec<String>) -> Vec<Strategy> {
 /// For the local proxy.
 pub fn stream_candidates() -> Vec<Strategy> {
     // Only Linux kernels resend an urgent byte correctly after the first copy expired.
-    let disorder: &[&str] = if cfg!(any(target_os = "linux", target_os = "android")) { &[" --disorder", " --oob --disorder"] } else { &[" --disorder"] };
+    let oob: &[&str] = if cfg!(any(target_os = "linux", target_os = "android")) { &[" --oob", " --oob --disorder"] } else { &[" --oob"] };
     let mut v = vec![];
-    // Disorder last: every connection waits for the kernel to resend the expired part.
-    for modes in [&["", " --oob"], disorder] {
+    // Disorder after plain cuts: every connection waits for the kernel to resend the expired part. Then what `is_risky`.
+    for modes in [&[""][..], &[" --disorder"], oob] {
         for mode in modes {
             v.extend(CUTS.iter().map(|c| format!("--split-pos={c}{mode}")));
         }
@@ -109,8 +113,10 @@ mod tests {
     }
 
     #[test]
-    fn disorder_comes_last() {
-        assert!(super::stream_candidates().iter().map(|s| s.to_string().contains("--disorder")).is_sorted());
+    fn plain_then_disorder_then_oob() {
+        let v = super::stream_candidates();
+        assert!(v.iter().map(super::is_risky).is_sorted());
+        assert!(v.iter().filter(|s| !super::is_risky(s)).map(|s| s.to_string().contains("--disorder")).is_sorted());
     }
 
     #[test]
