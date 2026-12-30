@@ -1,5 +1,7 @@
 # quietbox-core
 
+English · [Türkçe](README.tr.md) · [Русский](README.ru.md)
+
 The engine behind quietbox, a tool for getting past DPI-based site blocking. A
 Rust workspace of three library crates, with no UI and nothing
 platform-specific.
