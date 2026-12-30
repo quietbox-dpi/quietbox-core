@@ -8,7 +8,7 @@
 
 - Commits: use Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `chore:`, `style:`, `test:`) with an imperative, lowercase subject, e.g. `feat: add category-based blockcheck probes`.
 - The engine, blockcheck, DNS and the configuration file every app shares (`core-engine/src/config.rs`). No UI, and no OS paths: `load` and `save` take one. Blocked sites belong in `../quietbox-common/sites.toml`.
-- Error messages stay in English. The desktop app translates them by matching their text (`crates/ui-slint/src/turkish.rs` there), so rewording one breaks its translation.
+- Error messages stay in English. The apps translate them by matching their text (`crates/ui-slint/src/i18n.rs` in the desktop app), so rewording one breaks its translation.
 - When changing packet or desync behaviour, check the zapret C source in `/home/slideglide/Belgeler/zapret/nfq/` (`desync.c`, `darkmagic.c`, `protocol.c`) instead of relying on memory.
 - Comments: keep the ones that say *why* (DPI/ISP quirks, packet offsets, checksums, `// SAFETY:`). Do not narrate obvious code.
 
